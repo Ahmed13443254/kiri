@@ -77,6 +77,10 @@ pub struct ControlRequestBody {
     pub hooks: Option<Value>,
     #[serde(default)]
     pub permission_mode: Option<String>,
+    #[serde(default, rename = "permissionMode")]
+    pub permission_mode_camel: Option<String>,
+    #[serde(default)]
+    pub task_id: Option<String>,
     #[serde(default)]
     pub updated_input: Option<Value>,
 }

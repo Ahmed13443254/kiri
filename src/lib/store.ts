@@ -5,17 +5,46 @@ import { create } from "zustand";
 import {
   api,
   onEngineEvent,
+  onEngineExited,
   onEngineLagged,
   type ProjectRow,
   type SessionRow,
   type MessageRow,
+  type ProviderRow,
 } from "./engine";
 import type { EngineLine, ResultLine } from "./protocol";
 import { emptyState, reduce, type SessionState, type Entry } from "./reducer";
+import { applyLang, readStoredLang, storeLang, t, type Lang } from "./i18n";
+
+const earlyEventBuffer = new Map<string, EngineLine[]>();
+
+function applyLine(st: SessionState, line: EngineLine): SessionState {
+  switch (line.type) {
+    case "system":
+      if ((line as any).subtype === "init") {
+        return reduce(st, { type: "init", line: line as any });
+      }
+      return reduce(st, { type: "system", line: line as any });
+    case "assistant":
+      return reduce(st, { type: "assistant", line: line as any });
+    case "user":
+      return reduce(st, { type: "user", line: line as any });
+    case "stream_event":
+      return reduce(st, { type: "stream", line: line as any });
+    case "result":
+      return reduce(st, { type: "result", line: line as ResultLine });
+    case "control_request":
+      return reduce(st, { type: "control_request", line: line as any });
+    default:
+      return st;
+  }
+}
 
 interface Store {
-  screen: "s01" | "s06" | "s08" | "s09" | "s10" | "s11" | "s13" | "s14";
+  screen: "s01" | "s06" | "s08" | "s14";
   setScreen: (id: Store["screen"]) => void;
+  lang: Lang;
+  setLang: (lang: Lang) => void;
   projects: ProjectRow[];
   activeProject?: ProjectRow;
   sessions: SessionRow[];
@@ -24,8 +53,11 @@ interface Store {
   lagged: number;
   loading: boolean;
   error?: string;
+  providers: ProviderRow[];
+  activeProvider?: ProviderRow;
 
   bootstrap: () => Promise<void>;
+  loadProviders: () => Promise<void>;
   openProject: (path: string, name?: string) => Promise<void>;
   pickProject: () => Promise<void>;
   selectProject: (p: ProjectRow) => Promise<void>;
@@ -42,6 +74,8 @@ interface Store {
   answerQuestion: (requestId: string, answers: unknown, response?: string) => Promise<void>;
   setMode: (mode: string) => Promise<void>;
   setModel: (model: string, effort?: string) => Promise<void>;
+  /** Switch the provider the next session spawns against. */
+  setProvider: (providerId: string) => Promise<void>;
   handleLine: (sessionId: string, line: EngineLine) => void;
   loadSession: (s: SessionRow) => Promise<void>;
 }
@@ -51,7 +85,7 @@ interface Store {
  * re-openable page of those rows back into the same Entry shapes the live pipe
  * produces, so a reopened session renders through one code path.
  */
-/** The host reports transport failures in English; the shell copy is Arabic. */
+/** The host reports transport failures in English; the shell copy is translated. */
 function errText(e: unknown): string {
   const text = String(e);
   if (
@@ -59,7 +93,7 @@ function errText(e: unknown): string {
     text.includes("reading 'invoke'") ||
     text.includes("transformCallback")
   ) {
-    return "تعذّر الوصول إلى مضيف kiri. هذه الواجهة تعمل داخل تطبيق kiri فقط.";
+    return t("تعذّر الوصول إلى مضيف kiri. هذه الواجهة تعمل داخل تطبيق kiri فقط.");
   }
   return text;
 }
@@ -145,14 +179,85 @@ function messagesToEntries(messages: MessageRow[], fallbackModel = ""): Entry[] 
 
 const idle = (): SessionState => ({ ...emptyState(""), status: "idle" });
 
-export const useStore = create<Store>((set, get) => ({
+/** Apply the persisted language before the first paint, not after it. */
+const initialLang = readStoredLang();
+applyLang(initialLang);
+
+/**
+ * Re-entrancy latch for `send`. Module scope rather than store state because it
+ * must flip synchronously — a `set()` followed by an `await` would still let a
+ * second caller through in the same tick.
+ */
+let sending = false;
+
+export const useStore = create<Store>((set, get) => {
+  async function sendInner(text: string): Promise<void> {
+    let s = get().activeSession;
+    if (!s) {
+      s = await get().newSession();
+      if (!s) return;
+    }
+    const current = get().stream;
+    if (current.sessionId !== s.id) {
+      set({ stream: { ...emptyState(s.id), model: s.model }, error: undefined });
+    }
+    set({
+      stream: {
+        ...get().stream,
+        status: "running",
+        entries: [
+          ...get().stream.entries,
+          {
+            kind: "user",
+            id: `u-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            text,
+            at: new Date().toISOString(),
+          },
+        ],
+      },
+      error: undefined,
+    });
+    try {
+      await api.sendPrompt(s.id, text);
+    } catch (e) {
+      const project = get().activeProject;
+      if (project && String(e).includes("no live engine")) {
+        try {
+          const p = await api.spawnSession({
+            projectId: project.id,
+            cwd: project.path,
+            model: s.model || undefined,
+            effort: s.effort ?? undefined,
+            permissionMode: s.permissionMode || "default",
+            resume: s.id,
+            providerId: get().activeProvider?.id,
+          });
+          await api.sendPrompt(p.sessionId, text);
+          return;
+        } catch (resumeError) {
+          set({ stream: { ...get().stream, status: "error" }, error: String(resumeError) });
+          return;
+        }
+      }
+      set({ stream: { ...get().stream, status: "error" }, error: errText(e) });
+    }
+  }
+
+  return {
   screen: "s01",
   setScreen: (id) => set({ screen: id }),
+  lang: initialLang,
+  setLang: (lang) => {
+    storeLang(lang);
+    applyLang(lang);
+    set({ lang });
+  },
   projects: [],
   sessions: [],
   stream: idle(),
   lagged: 0,
   loading: false,
+  providers: [],
 
   async bootstrap() {
     set({ loading: true });
@@ -163,6 +268,20 @@ export const useStore = create<Store>((set, get) => ({
       if (first) await get().selectProject(first);
     } catch (e) {
       set({ loading: false, error: errText(e) });
+    }
+  },
+
+  /** Providers are global, not per project, so they load once at startup. */
+  async loadProviders() {
+    try {
+      const [providers, active] = await Promise.all([
+        api.listProviders(),
+        api.getActiveProvider().catch(() => null),
+      ]);
+      set({ providers, activeProvider: active ?? providers[0] });
+    } catch {
+      // A host without the provider commands must still boot.
+      set({ providers: [] });
     }
   },
 
@@ -186,7 +305,7 @@ export const useStore = create<Store>((set, get) => ({
       const chosen = await open({
         directory: true,
         multiple: false,
-        title: "افتح مجلد مشروع",
+        title: t("افتح مجلد مشروع"),
       });
       if (typeof chosen !== "string") return;
       await get().openProject(chosen);
@@ -223,12 +342,15 @@ export const useStore = create<Store>((set, get) => ({
     set({ loading: true, error: undefined });
 
     // The transcript is the source of truth: load it from disk, not from memory.
+    // A failure here must surface: silently rendering an empty transcript hides
+    // a broken index behind a screen that looks like a fresh session.
     let stored: Entry[] = [];
+    let loadError: string | undefined;
     try {
       const messages = await api.readMessages(project.id, s.id);
       stored = messagesToEntries(messages, s.model);
-    } catch {
-      stored = [];
+    } catch (e) {
+      loadError = errText(e);
     }
 
     const prev = get().stream;
@@ -247,6 +369,7 @@ export const useStore = create<Store>((set, get) => ({
         entries: stored.length > 0 ? stored : base.entries,
       },
       loading: false,
+      error: loadError,
     });
   },
 
@@ -271,11 +394,12 @@ export const useStore = create<Store>((set, get) => ({
   async newSession(): Promise<SessionRow | undefined> {
     const project = get().activeProject;
     if (!project) {
-      set({ error: "افتح مشروعاً أولاً." });
+      set({ error: t("افتح مشروعاً أولاً.") });
       return undefined;
     }
     const mode = get().stream.permissionMode || "default";
-    const model = get().stream.model;
+    const provider = get().activeProvider;
+    const model = get().stream.model || provider?.default_model || "";
     const effort = get().stream.effort;
     try {
       const p = await api.spawnSession({
@@ -284,11 +408,12 @@ export const useStore = create<Store>((set, get) => ({
         model: model || undefined,
         effort: effort || undefined,
         permissionMode: mode,
+        providerId: provider?.id,
       });
       const session: SessionRow = {
         id: p.sessionId,
-        title: "جلسة جديدة",
-        model: model || "claude-opus-5-5",
+        title: t("جلسة جديدة"),
+        model,
         effort: effort || null,
         permissionMode: mode,
         status: "active",
@@ -300,12 +425,27 @@ export const useStore = create<Store>((set, get) => ({
         updatedAt: new Date().toISOString(),
         turnCount: 0,
       };
-      set((st) => ({
-        sessions: [session, ...st.sessions.filter((x) => x.id !== session.id)],
-        activeSession: session,
-        stream: { ...emptyState(session.id), model: session.model, effort: session.effort ?? "", permissionMode: mode },
-        error: undefined,
-      }));
+      set((st) => {
+        let nextStream: SessionState = {
+          ...emptyState(session.id),
+          model: session.model,
+          effort: session.effort ?? "",
+          permissionMode: mode,
+        };
+        const early = earlyEventBuffer.get(session.id);
+        if (early && early.length > 0) {
+          earlyEventBuffer.delete(session.id);
+          for (const ev of early) {
+            nextStream = applyLine(nextStream, ev);
+          }
+        }
+        return {
+          sessions: [session, ...st.sessions.filter((x) => x.id !== session.id)],
+          activeSession: session,
+          stream: nextStream,
+          error: undefined,
+        };
+      });
       return session;
     } catch (e) {
       set({ error: errText(e) });
@@ -315,45 +455,16 @@ export const useStore = create<Store>((set, get) => ({
 
   async send(text) {
     if (!text.trim()) return;
-    let s = get().activeSession;
-    if (!s) {
-      s = await get().newSession();
-      if (!s) return;
-    }
-    const current = get().stream;
-    if (current.sessionId !== s.id) {
-      set({ stream: { ...emptyState(s.id), model: s.model }, error: undefined });
-    }
-    set({
-      stream: {
-        ...get().stream,
-        status: "running",
-        entries: [...get().stream.entries, { kind: "user", id: `u-${Date.now()}`, text, at: new Date().toISOString() }],
-      },
-      error: undefined,
-    });
+    // Two guards, not one. `PromptComposer` blocks on `busy`, but the store is
+    // also reached from the retry button and from resume, and a double-submit
+    // there would push the same prompt twice into a live engine.
+    if (sending) return;
+    if (get().stream.status === "running") return;
+    sending = true;
     try {
-      await api.sendPrompt(s.id, text);
-    } catch (e) {
-      const project = get().activeProject;
-      if (project && String(e).includes("no live engine")) {
-        try {
-          const p = await api.spawnSession({
-            projectId: project.id,
-            cwd: project.path,
-            model: s.model || undefined,
-            effort: s.effort ?? undefined,
-            permissionMode: s.permissionMode || "default",
-            resume: s.id,
-          });
-          await api.sendPrompt(p.sessionId, text);
-          return;
-        } catch (resumeError) {
-          set({ stream: { ...get().stream, status: "error" }, error: String(resumeError) });
-          return;
-        }
-      }
-      set({ stream: { ...get().stream, status: "error" }, error: errText(e) });
+      await sendInner(text);
+    } finally {
+      sending = false;
     }
   },
 
@@ -371,7 +482,7 @@ export const useStore = create<Store>((set, get) => ({
   async decide(requestId, behavior, extra) {
     const s = get().activeSession;
     if (!s) {
-      set({ error: "لا جلسة نشطة لاستلام القرار." });
+      set({ error: t("لا جلسة نشطة لاستلام القرار.") });
       return;
     }
     set({ error: undefined });
@@ -405,7 +516,7 @@ export const useStore = create<Store>((set, get) => ({
   async answerQuestion(requestId, answers, response) {
     const s = get().activeSession;
     if (!s) {
-      set({ error: "لا جلسة نشطة لاستلام الإجابة." });
+      set({ error: t("لا جلسة نشطة لاستلام الإجابة.") });
       return;
     }
     set((st) => ({
@@ -470,47 +581,58 @@ export const useStore = create<Store>((set, get) => ({
     }
   },
 
-  handleLine(sessionId, line) {
-    const st = get().stream;
-    if (st.sessionId && st.sessionId !== sessionId) return;
-    switch (line.type) {
-      case "system":
-        if ((line as any).subtype === "init") {
-          set({ stream: reduce(st, { type: "init", line: line as any }) });
-        } else {
-          set({ stream: reduce(st, { type: "system", line: line as any }) });
-        }
-        break;
-      case "assistant":
-        set({ stream: reduce(st, { type: "assistant", line: line as any }) });
-        break;
-      case "user":
-        set({ stream: reduce(st, { type: "user", line: line as any }) });
-        break;
-      case "stream_event":
-        set({ stream: reduce(st, { type: "stream", line: line as any }) });
-        break;
-      case "result": {
-        set({ stream: reduce(st, { type: "result", line: line as ResultLine }) });
-        const project = get().activeProject;
-        if (project) {
-          void api.listSessions(project.id).then((sessions) => {
-            set((state) => ({
-              sessions,
-              activeSession: sessions.find((row) => row.id === state.activeSession?.id) ?? state.activeSession,
-            }));
-          }).catch(() => {});
-        }
-        break;
-      }
-      case "control_request":
-        set({ stream: reduce(st, { type: "control_request", line: line as any }) });
-        break;
-      default:
-        break;
+  /**
+   * Switch the provider used for the next spawn. Existing sessions keep the
+   * provider they were started with — the engine child already holds its base
+   * URL and key, so changing the store here must not pretend otherwise.
+   */
+  async setProvider(providerId) {
+    const provider = get().providers.find((p) => p.id === providerId);
+    if (!provider) return;
+    set({ activeProvider: provider, error: undefined });
+    try {
+      await api.setActiveProvider(providerId);
+      set((st) => ({
+        stream: st.activeSession ? st.stream : { ...st.stream, model: provider.default_model },
+      }));
+    } catch (e) {
+      set({ error: errText(e) });
     }
   },
-}));
+
+  handleLine(sessionId, line) {
+    // Read the stream inside the `set` updater, never once up front: several
+    // lines can arrive before React re-renders, and a snapshot taken at entry
+    // would make each of them overwrite the previous one's work.
+    set((snap) => {
+      const st = snap.stream;
+      if (st.sessionId !== sessionId) {
+        const buf = earlyEventBuffer.get(sessionId) ?? [];
+        if (buf.length < 100) {
+          buf.push(line);
+          earlyEventBuffer.set(sessionId, buf);
+        }
+        return {};
+      }
+      return { stream: applyLine(st, line) };
+    });
+
+    // A finished turn changes the index rows (cost, status, turn count), so the
+    // session list is refreshed — outside the reducer, which stays pure.
+    if (line.type === "result") {
+      const project = get().activeProject;
+      if (project) {
+        void api.listSessions(project.id).then((sessions) => {
+          set((state) => ({
+            sessions,
+            activeSession: sessions.find((row) => row.id === state.activeSession?.id) ?? state.activeSession,
+          }));
+        }).catch(() => {});
+      }
+    }
+  },
+  };
+});
 
 export async function wireEngine(): Promise<() => void> {
   const un1 = await onEngineEvent(({ sessionId, line }) => {
@@ -518,9 +640,22 @@ export async function wireEngine(): Promise<() => void> {
   });
   const un2 = await onEngineLagged((n) => {
     useStore.setState({ lagged: n });
+    const active = useStore.getState().activeSession;
+    if (active) {
+      void useStore.getState().selectSession(active);
+    }
+  });
+  const un3 = await onEngineExited((sessionId) => {
+    useStore.setState((st) => {
+      if (st.stream.sessionId !== sessionId) return {};
+      return {
+        stream: applyLine(st.stream, { type: "system", subtype: "engine_exited" } as EngineLine),
+      };
+    });
   });
   return () => {
     un1();
     un2();
+    un3();
   };
 }

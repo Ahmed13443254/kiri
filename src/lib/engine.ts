@@ -86,6 +86,38 @@ export interface VaultStatus {
   hasEnvKey: boolean;
 }
 
+/** One model id the user attached to a provider. kiri does not ship catalogues. */
+export interface ModelEntry {
+  id: string;
+  label: string;
+}
+
+export type ProviderKind = "anthropic" | "openai";
+
+/**
+ * A configured AI backend. `base_url` + `kind` are the whole abstraction: any
+ * Anthropic-compatible or OpenAI-compatible endpoint works, which is what lets
+ * a user add a provider kiri has never heard of.
+ *
+ * The key is never part of this shape. Only `key_present` crosses the boundary.
+ */
+export interface ProviderRow {
+  id: string;
+  name: string;
+  kind: ProviderKind;
+  base_url: string;
+  default_model: string;
+  models: ModelEntry[];
+  is_builtin: boolean;
+  key_present: boolean;
+}
+
+export interface ProviderTest {
+  ok: boolean;
+  status?: number | null;
+  message: string;
+}
+
 export interface TaskRow {
   id: string;
   kind: string;
@@ -174,6 +206,7 @@ export const api = {
     permissionMode: string;
     resume?: string;
     forkOf?: string;
+    providerId?: string;
   }) => invoke<{ sessionId: string; pid: number }>("spawn_session", args),
 
   sendPrompt: (sessionId: string, text: string) =>
@@ -241,10 +274,36 @@ export const api = {
 
   vaultStatus: () => invoke<VaultStatus>("vault_status"),
 
-  vaultSetKey: (key: string) =>
-    invoke<{ present: boolean }>("vault_set_key", { key }),
+  vaultSetKey: (key: string, providerId?: string) =>
+    invoke<{ present: boolean; provider_id: string }>("vault_set_key", { key, providerId }),
 
-  vaultClear: () => invoke<{ present: boolean }>("vault_clear"),
+  vaultClear: (providerId?: string) =>
+    invoke<{ present: boolean; provider_id: string }>("vault_clear", { providerId }),
+
+  // Provider registry. The key travels one way only: in through
+  // `saveProvider(provider, apiKey)`, never back out.
+  listProviders: () =>
+    invoke<{ providers: ProviderRow[]; active: string | null }>("list_providers").then((r) => r.providers),
+
+  saveProvider: (provider: Omit<ProviderRow, "key_present"> & { key_present?: boolean }, apiKey?: string) =>
+    invoke<ProviderRow>("save_provider", { provider, apiKey }),
+
+  deleteProvider: (providerId: string) =>
+    invoke<{ deleted: string; active: string | null }>("delete_provider", { providerId }),
+
+  setActiveProvider: (providerId: string) =>
+    invoke<{ active: string }>("set_active_provider", { providerId }),
+
+  getActiveProvider: () => invoke<ProviderRow | null>("get_active_provider"),
+
+  /** Real 1-token round trip. Returns a status line, never the key. */
+  testProvider: (providerId: string) =>
+    invoke<ProviderTest>("test_provider", { providerId }),
+
+  /** The provider's own model list, best effort; falls back to `configured`. */
+  listModels: (providerId: string) =>
+    invoke<{ configured: ModelEntry[]; live: ModelEntry[] }>("list_models", { providerId })
+      .then((r) => (r.live.length > 0 ? r.live : r.configured)),
 
   listCheckpoints: (projectId: string, sessionId: string) =>
     invoke<CheckpointRow[]>("list_checkpoints", { projectId, sessionId }),
@@ -278,6 +337,9 @@ export const api = {
   /** Read a file through the engine's own path rules, not the renderer's. */
   readFile: (sessionId: string, path: string, offset?: number, limit?: number) =>
     invoke<unknown>("read_file", { sessionId, path, offset, limit }),
+
+  saveExtension: (projectId: string, kind: "mcp" | "skill" | "agent" | "tool", payload: Record<string, unknown>) =>
+    invoke<{ ok: boolean; path: string }>("save_extension", { projectId, kind, payload }),
 };
 
 /** Subscribe to the host's engine pump. Order is the pipe's order. */
@@ -289,4 +351,8 @@ export async function onEngineEvent(
 
 export async function onEngineLagged(cb: (n: number) => void): Promise<UnlistenFn> {
   return listen<{ dropped: number }>("engine://lagged", (e) => cb(e.payload.dropped));
+}
+
+export async function onEngineExited(cb: (sessionId: string) => void): Promise<UnlistenFn> {
+  return listen<{ sessionId: string }>("engine://exited", (e) => cb(e.payload.sessionId));
 }

@@ -1,6 +1,7 @@
-import { useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { Badge, Button } from "./primitives";
 import { useFocusTrap } from "../lib/focus";
+import { useI18n } from "../lib/useI18n";
 
 export interface QuestionOption {
   label?: string;
@@ -25,14 +26,12 @@ export function QuestionCard(props: {
   onAnswer: (answers: unknown, response?: string) => void;
 }) {
   const { requestId, questions, onAnswer } = props;
+  const { t } = useI18n();
   const [picked, setPicked] = useState<Record<number, Set<string>>>({});
   const [freeform, setFreeform] = useState<string>("");
   const [custom, setCustom] = useState<Record<number, string>>({});
   const [answered, setAnswered] = useState(false);
   const dialogRef = useRef<HTMLDivElement>(null);
-  useFocusTrap(dialogRef);
-
-  if (answered) return null;
 
   function toggle(qi: number, value: string, multi: boolean) {
     setPicked((prev) => {
@@ -69,6 +68,17 @@ export function QuestionCard(props: {
     onAnswer(answers, freeform.trim() ? freeform.trim() : undefined);
   }
 
+  // Dismissing a question means "no answer", which the engine treats as the
+  // user declining to choose. It must be possible without a mouse.
+  const dismiss = useCallback(() => {
+    setAnswered(true);
+    onAnswer({}, undefined);
+  }, [onAnswer]);
+
+  useFocusTrap(dialogRef, !answered, dismiss);
+
+  if (answered) return null;
+
   const allAnswered = questions.every((_q, qi) => {
     if ((custom[qi] ?? "").trim()) return true;
     const set = picked[qi];
@@ -76,14 +86,21 @@ export function QuestionCard(props: {
   });
 
   return (
-    <div className="k-scrim" role="dialog" aria-modal="true" aria-labelledby={`q-${requestId}`}>
-      <div ref={dialogRef} className="k-dialog k-dialog--wide">
+    <div className="k-scrim">
+      <div
+        ref={dialogRef}
+        className="k-dialog k-dialog--wide"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={`q-${requestId}`}
+        tabIndex={-1}
+      >
         <div className="k-dialog__head">
-          <Badge variant="info">سؤال من المحرك</Badge>
+          <Badge variant="info">{t("سؤال من المحرك")}</Badge>
         </div>
         <div className="k-questions">
           {questions.map((q, qi) => {
-            const legend = q.header ?? `سؤال ${qi + 1}`;
+            const legend = q.header ?? t("سؤال {n}").replace("{n}", String(qi + 1));
             return (
               <fieldset key={`${requestId}-${qi}`} className="k-fieldset">
                 <legend id={qi === 0 ? `q-${requestId}` : undefined}>{legend}</legend>
@@ -113,8 +130,16 @@ export function QuestionCard(props: {
                       </label>
                     );
                   })}
-                  <label className="k-option">
+                  {/*
+                    This was a <label> wrapping another <input> for the custom
+                    answer: a label inside a label, which makes the outer label
+                    ambiguous and swallows clicks meant for the inner field. The
+                    outer element is a div now; the radio/checkbox gets its own
+                    label, and the text field has its own aria-label.
+                  */}
+                  <div className="k-option">
                     <input
+                      id={`q-${requestId}-${qi}-custom`}
                       type={q.multiSelect ? "checkbox" : "radio"}
                       name={`q-${requestId}-${qi}`}
                       checked={custom[qi] !== undefined}
@@ -128,40 +153,45 @@ export function QuestionCard(props: {
                       }
                     />
                     <span className="k-option__text">
-                      <span className="k-option__label">إجابة أخرى</span>
+                      <label className="k-option__label" htmlFor={`q-${requestId}-${qi}-custom`}>
+                        {t("إجابة أخرى")}
+                      </label>
                       {custom[qi] !== undefined ? (
                         <input
                           className="k-input"
                           dir="auto"
                           value={custom[qi]}
-                          aria-label="إجابة أخرى"
+                          aria-label={t("إجابة أخرى")}
                           onChange={(e) =>
                             setCustom((c) => ({ ...c, [qi]: e.target.value }))
                           }
                         />
                       ) : null}
                     </span>
-                  </label>
+                  </div>
                 </div>
               </fieldset>
             );
           })}
 
           <label className="k-field">
-            <span className="k-label">ردّك (اختياري)</span>
+            <span className="k-label">{t("ردّك (اختياري)")}</span>
             <textarea
               className="k-input"
               dir="auto"
               value={freeform}
               onChange={(e) => setFreeform(e.target.value)}
-              aria-label="ردّ حر"
+              aria-label={t("ردّ حر")}
             />
           </label>
         </div>
 
         <div className="k-dialog__actions">
+          <Button variant="ghost" onClick={dismiss}>
+            {t("تخطّي")}
+          </Button>
           <Button variant="primary" onClick={submit} disabled={!allAnswered}>
-            إرسال
+            {t("إرسال")}
           </Button>
         </div>
       </div>

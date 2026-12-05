@@ -15,16 +15,40 @@ use std::time::Duration;
 pub const DEFAULT_BASE: &str = "https://api.anthropic.com";
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
+/// OpenAI's own endpoint; a compatible gateway supplies its own base URL.
+pub const DEFAULT_OPENAI_BASE: &str = "https://api.openai.com/v1";
+
+/// Which wire protocol the client speaks. The rest of the engine only ever
+/// sees Anthropic-shaped requests and `Delta`s, so this stays confined to
+/// this module and `api_openai`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ProviderKind {
+    Anthropic,
+    OpenAi,
+}
+
+impl ProviderKind {
+    /// Accepts the spellings a user may put in config. An empty or unknown
+    /// value falls back to Anthropic: that is the historical default and a
+    /// typo must not silently send traffic to a different vendor.
+    pub fn parse(s: &str) -> ProviderKind {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "openai" | "openai-compatible" | "openai_compatible" | "compat" => ProviderKind::OpenAi,
+            _ => ProviderKind::Anthropic,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct Client {
-    http: reqwest::Client,
-    base: String,
-    api_key: String,
-    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) http: reqwest::Client,
+    pub(crate) base: String,
+    pub(crate) api_key: String,
+    kind: ProviderKind,
+    pub(crate) cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Optional wire sink for retry / error notices (the GUI's retry counter).
     /// Never carries the key or the request body.
-    events: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
+    pub(crate) events: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
 }
 
 #[derive(Debug, Clone)]
@@ -66,6 +90,10 @@ impl Usage {
 
 impl Client {
     pub fn new(base: &str, api_key: &str) -> Self {
+        Self::new_with_kind(ProviderKind::Anthropic, base, api_key)
+    }
+
+    pub fn new_with_kind(kind: ProviderKind, base: &str, api_key: &str) -> Self {
         Self {
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(600))
@@ -74,9 +102,14 @@ impl Client {
                 .expect("http client"),
             base: base.trim_end_matches('/').to_string(),
             api_key: api_key.to_string(),
+            kind,
             cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             events: None,
         }
+    }
+
+    pub fn kind(&self) -> ProviderKind {
+        self.kind
     }
 
     /// Attach the session's wire channel so retries and API errors surface as
@@ -93,7 +126,7 @@ impl Client {
         c
     }
 
-    fn emit_event(&self, v: Value) {
+    pub(crate) fn emit_event(&self, v: Value) {
         if let Some(tx) = &self.events {
             let _ = tx.send(v);
         }
@@ -113,6 +146,37 @@ impl Client {
 
     pub fn has_key(&self) -> bool {
         !self.api_key.is_empty()
+    }
+
+    /// Map a transport status onto the retry/fatal split the retry loop in
+    /// `stream` understands. Shared by every provider so 429/5xx handling and
+    /// the clipped error body stay identical no matter who answers.
+    pub(crate) async fn classify_response(
+        &self,
+        resp: reqwest::Response,
+    ) -> std::result::Result<reqwest::Response, E> {
+        let status = resp.status();
+        if status == 429 || status == 529 || status.as_u16() >= 500 {
+            let retry_after = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .map(|s| s.saturating_mul(1000));
+            return Err(E::Retry {
+                status: status.as_u16(),
+                retry_after,
+            });
+        }
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(E::Fatal(format!(
+                "api_error {}: {}",
+                status.as_u16(),
+                clip(&text, 2000)
+            )));
+        }
+        Ok(resp)
     }
 
     /// Stream one assistant turn. `on_event` is called for every delta; a
@@ -177,6 +241,17 @@ impl Client {
         req: &Value,
         on_event: &mut (dyn FnMut(Delta) -> Result<()> + Send),
     ) -> std::result::Result<Completed, E> {
+        match self.kind {
+            ProviderKind::Anthropic => self.try_stream_anthropic(req, on_event).await,
+            ProviderKind::OpenAi => crate::api_openai::try_stream_openai(self, req, on_event).await,
+        }
+    }
+
+    async fn try_stream_anthropic(
+        &self,
+        req: &Value,
+        on_event: &mut (dyn FnMut(Delta) -> Result<()> + Send),
+    ) -> std::result::Result<Completed, E> {
         let body = req.clone();
 
         let resp = self
@@ -219,18 +294,19 @@ impl Client {
         let mut cur_thinking = String::new();
 
         let mut stream = resp.bytes_stream();
-        let mut buf = String::new();
+        let mut buf: Vec<u8> = Vec::new();
 
         while let Some(chunk) = stream.next().await {
             if self.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(E::Fatal("interrupted: stream cancelled by the GUI".into()));
             }
             let chunk = chunk.map_err(|e| E::Fatal(format!("api_stream_error: {e}")))?;
-            buf.push_str(&String::from_utf8_lossy(&chunk));
+            buf.extend_from_slice(&chunk);
 
-            while let Some(pos) = buf.find('\n') {
-                let line = buf[..pos].trim_end_matches('\r').to_string();
-                buf.drain(..pos + 1);
+            while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                let raw_line: Vec<u8> = buf.drain(..=pos).collect();
+                let line_str = String::from_utf8_lossy(&raw_line[..raw_line.len() - 1]);
+                let line = line_str.trim_end_matches('\r').to_string();
                 if line.is_empty() || line.starts_with("event:") || line.starts_with(':') {
                     continue;
                 }
@@ -372,7 +448,7 @@ impl From<anyhow::Error> for E {
     }
 }
 
-enum E {
+pub(crate) enum E {
     Retry {
         status: u16,
         retry_after: Option<u64>,
@@ -380,7 +456,7 @@ enum E {
     Fatal(String),
 }
 
-fn parse_usage(v: Option<&Value>) -> Usage {
+pub(crate) fn parse_usage(v: Option<&Value>) -> Usage {
     let Some(v) = v else { return Usage::default() };
     Usage {
         input_tokens: v.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
@@ -396,7 +472,7 @@ fn parse_usage(v: Option<&Value>) -> Usage {
     }
 }
 
-fn clip(s: &str, n: usize) -> String {
+pub(crate) fn clip(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         s.to_string()
     } else {

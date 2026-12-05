@@ -159,9 +159,24 @@ pub fn list_rules(conn: &Connection, project_id: &str) -> Result<Vec<Value>> {
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
+/// Delete one rule, but only one this scope owns.
+///
+/// The statement used to be `where id = ?1`: the scope was checked for the
+/// write capability and then ignored, so a rule id from another project deleted
+/// that project's rule. Rule ids are `rule-<uuid>`, but they are returned to the
+/// renderer in `list_rules`, so knowing one is not a privilege.
 pub fn delete_rule(conn: &Connection, scope: &Scope, id: &str) -> Result<()> {
     scope.require_write()?;
-    conn.execute("delete from permission_rules where id = ?1", [id])?;
+    let project = scope.project_id().unwrap_or("");
+    let n = conn.execute(
+        "delete from permission_rules where id = ?1 and project_id = ?2",
+        params![id, project],
+    )?;
+    if n == 0 {
+        // Fail closed rather than silently succeeding: a caller that believes it
+        // deleted a rule must not be told it worked when nothing matched.
+        return Err(super::ScopeError::OutOfScope(id.to_string()).into());
+    }
     Ok(())
 }
 
@@ -200,4 +215,72 @@ pub fn answer_question(conn: &Connection, request_id: &str, answers: &Value) -> 
         params![answers.to_string(), now(), request_id],
     )?;
     Ok(n == 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{projects, Db};
+
+    fn tmp_db(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("kiri-{}-{}.sqlite3", name, uuid::Uuid::new_v4()))
+    }
+
+    fn rule(ty: &str, tool: &str, pattern: &str) -> RuleInput {
+        RuleInput {
+            rule_type: ty.to_string(),
+            tool: tool.to_string(),
+            pattern: Some(pattern.to_string()),
+            scope: "project".to_string(),
+            origin: "user".to_string(),
+            enabled: true,
+        }
+    }
+
+    /// Deleting by id used to ignore the project. A rule id from project B,
+    /// passed with a scope for project A, removed B's rule. The delete must now
+    /// report out-of-scope instead of succeeding.
+    #[test]
+    fn delete_rule_refuses_another_projects_rule() {
+        let p = tmp_db("rule");
+        let db = Db::open(&p).expect("open");
+        let root = Scope::root();
+        let (a, b) = db
+            .read(&root, |c| {
+                let a = projects::open_project(c, "C:/kiri-a", "kiri-a")?;
+                let b = projects::open_project(c, "C:/kiri-b", "kiri-b")?;
+                Ok((a, b))
+            })
+            .expect("projects");
+
+        let sb = Scope::write_all(Scope::read(b.id.clone()));
+        db.write(&sb, |tx| Ok(upsert_rule(tx, &b.id, &rule("allow", "Bash", "ls *"))?))
+            .expect("seed b");
+        let id: String = db
+            .read(&sb, |c| {
+                Ok(c.query_row("select id from permission_rules where project_id = ?1", params![b.id], |r| {
+                    r.get::<_, String>(0)
+                })?)
+            })
+            .expect("rule id");
+
+        let sa = Scope::write_all(Scope::read(a.id.clone()));
+        let err = db
+            .write(&sa, |tx| Ok(delete_rule(tx, &sa, &id)?))
+            .expect_err("cross-project delete must fail");
+        assert!(
+            format!("{err}").to_lowercase().contains("scope"),
+            "expected an out-of-scope error, got: {err}"
+        );
+
+        // B's rule is still there.
+        let n: i64 = db
+            .read(&sb, |c| {
+                Ok(c.query_row("select count(*) from permission_rules where id = ?1", params![id], |r| r.get(0))?)
+            })
+            .expect("count");
+        assert_eq!(n, 1, "project B's rule was deleted by project A");
+
+        std::fs::remove_file(p).ok();
+    }
 }

@@ -3,7 +3,7 @@ name = "kiri-engine"
 version = "0.1.0"
 edition = "2021"
 description = "kiri agent engine: a clean-room agentic loop speaking newline-delimited JSON over stdio"
-license = "MIT"
+license = "Apache-2.0"
 
 [[bin]]
 name = "kiri-engine"

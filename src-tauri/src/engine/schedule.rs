@@ -1,7 +1,5 @@
 // The host's in-process jobs (architecture.md: no queue service, no cron daemon).
 //
-//   wakeup.fired      every 15 s  -- claim due wakeups, write the prompt
-//   cron.tick         every 30 s  -- claim due cron jobs, submit the prompt
 //   transcript.watch  fs events, 1 s debounce -- tail .jsonl into the index
 //   session.reap      every 30 s  -- pid gone -> interrupted (or done)
 //   checkpoint.gc     hourly      -- unused blobs older than 7 days, bounded
@@ -9,6 +7,13 @@
 //   db.vacuum         weekly, idle only
 //
 // Each claim is a single-row write, not a table scan.
+//
+// There is deliberately no wakeup or cron timer here. The tables exist and the
+// claim helpers exist, but nothing in the product can create a row: there is no
+// command, no setting and no engine message that calls `add_wakeup` or
+// `add_cron`. Two timers that woke every 15 and 30 seconds to scan tables that
+// could never be non-empty were pure battery cost, so they were removed. Wiring
+// a scheduler is a feature, not a timer: when it ships it re-adds the tick.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,8 +26,6 @@ use crate::db::{Scope, Db};
 use crate::host::Host;
 
 pub fn spawn_all(host: Arc<Host>) {
-    spawn(host.clone(), "wakeup.fired", Duration::from_secs(15), |h| wakeup_fired(h));
-    spawn(host.clone(), "cron.tick", Duration::from_secs(30), |h| cron_tick(h));
     spawn(host.clone(), "session.reap", Duration::from_secs(30), |h| session_reap(h));
     spawn(host.clone(), "checkpoint.gc", Duration::from_secs(3600), |h| checkpoint_gc(h));
     spawn(host.clone(), "usage.rollup", Duration::from_secs(3600), |h| usage_rollup(h));
@@ -44,62 +47,6 @@ where
             let _ = job(host.clone()).await;
         }
     });
-}
-
-/// 15 s: claim due wakeups and write the prompt to the owning child's stdin.
-/// A sleeping session (no child, dead pipe) is skipped, not resurrected.
-async fn wakeup_fired(host: Arc<Host>) -> Result<()> {
-    let scope = Scope::root();
-    let due = host
-        .db
-        .write(&scope, |tx| Ok(crate::db::background::claim_due_wakeups(tx, 32)?))?;
-
-    for (_, session_id, prompt) in due {
-        if prompt.trim().is_empty() {
-            continue;
-        }
-        let Some(child) = host.child(&session_id).await else {
-            continue; // no live engine: this wakeup is not deliverable
-        };
-        if child.send_user_prompt(&prompt).await.is_err() {
-            continue; // pipe gone: leave the row claimed, the GUI shows the gap
-        }
-    }
-    Ok(())
-}
-
-/// 30 s: claim due cron jobs promising and submit them the same way.
-async fn cron_tick(host: Arc<Host>) -> Result<()> {
-    let scope = Scope::root();
-    let due = host
-        .db
-        .read(&scope, |c| Ok(crate::db::background::claim_due_crons(c, 32)?))?;
-
-    for job in due {
-        let session_id = job["sessionId"].as_str().unwrap_or_default().to_string();
-        let prompt = job["prompt"].as_str().unwrap_or_default().to_string();
-        let recurring = job["recurring"].as_bool().unwrap_or(true);
-        if prompt.trim().is_empty() {
-            continue;
-        }
-        let Some(child) = host.child(&session_id).await else {
-            continue;
-        };
-        if child.send_user_prompt(&prompt).await.is_err() {
-            continue;
-        }
-        let scope = Scope::root();
-        let _ = host.db.write(&scope, |tx| {
-            crate::db::background::advance_cron(
-                tx,
-                job["id"].as_str().unwrap_or_default(),
-                job["cron"].as_str().unwrap_or_default(),
-                recurring,
-            )?;
-            Ok(())
-        });
-    }
-    Ok(())
 }
 
 /// 30 s: a session whose pid is gone becomes `interrupted`, or `done` if a
@@ -150,10 +97,13 @@ async fn session_reap(host: Arc<Host>) -> Result<()> {
 
 #[cfg(windows)]
 fn process_alive(pid: i64) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
     std::process::Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains(&format!("\"{pid}\"")))
         .unwrap_or(false)
 }
 

@@ -230,19 +230,41 @@ impl Settings {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .or_else(|| self.str("baseURL"))
-            .unwrap_or_else(|| crate::api::DEFAULT_BASE.to_string())
+            .unwrap_or_else(|| match self.provider_kind() {
+                crate::api::ProviderKind::OpenAi => crate::api::DEFAULT_OPENAI_BASE.to_string(),
+                crate::api::ProviderKind::Anthropic => crate::api::DEFAULT_BASE.to_string(),
+            })
     }
 
     /// Effective model key. Never logged, never snapshotted: only the
     /// `key_present` boolean leaves the engine.
+    ///
+    /// `KIRI_PROVIDER_KEY` is what the host injects per provider; the legacy
+    /// variable stays as a fallback so a user's existing shell setup keeps
+    /// working. The provider-specific one wins because the host is authoritative
+    /// about which vendor this session is talking to.
     pub fn api_key(&self) -> String {
-        std::env::var("ANTHROPIC_API_KEY")
+        std::env::var("KIRI_PROVIDER_KEY")
             .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
             .filter(|s| !s.trim().is_empty())
             // `merged["apiKey"]` already carries the KIRI_MODEL_KEY env
             // override applied in `load`, so env still outranks the file.
             .or_else(|| self.str("apiKey"))
             .unwrap_or_default()
+    }
+
+    /// Wire protocol of the configured endpoint. `KIRI_PROVIDER_KIND` is the
+    /// host's per-provider signal; a settings-file override exists so a user can
+    /// pin it without the GUI.
+    pub fn provider_kind(&self) -> crate::api::ProviderKind {
+        std::env::var("KIRI_PROVIDER_KIND")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.str("providerKind"))
+            .map(|s| crate::api::ProviderKind::parse(&s))
+            .unwrap_or(crate::api::ProviderKind::Anthropic)
     }
 
     /// Permission rules from settings. The pipeline itself decides which kind
@@ -456,6 +478,7 @@ mod tests {
             one_shot_prompt: None,
             api_key: String::new(),
             base_url: String::new(),
+            provider_kind: crate::api::ProviderKind::Anthropic,
         };
         let reloaded = Settings::load(&cfg);
         let rules = reloaded.rules();

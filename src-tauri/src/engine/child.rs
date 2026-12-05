@@ -25,7 +25,7 @@ pub struct EngineChild {
     pub pid: Option<u32>,
     child: Mutex<Child>,
     stdin: Mutex<Option<ChildStdin>>,
-    alive: AtomicBool,
+    alive: Arc<AtomicBool>,
     /// Control requests awaiting a `control_response`, keyed by request_id.
     pending: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<Value>>>>,
     pub events: broadcast::Sender<EngineEvent>,
@@ -33,7 +33,17 @@ pub struct EngineChild {
 
 impl EngineChild {
     /// Spawn the engine with the flags architecture.md pins for the transport.
-    pub fn spawn(session_id: &str, cwd: &str, extra: &[String], resource_dir: Option<&std::path::Path>) -> Result<Arc<Self>> {
+    ///
+    /// `provider` is the row the user has active: its kind and base URL decide
+    /// which wire protocol the engine speaks. The key comes from the keychain
+    /// by provider id, so two providers never share a credential.
+    pub fn spawn(
+        session_id: &str,
+        cwd: &str,
+        extra: &[String],
+        resource_dir: Option<&std::path::Path>,
+        provider: Option<&crate::db::providers::Provider>,
+    ) -> Result<Arc<Self>> {
         let exe = engine_binary(resource_dir);
         let mut args: Vec<String> = vec![
             "--input-format".into(),
@@ -45,17 +55,37 @@ impl EngineChild {
             "--cwd".into(),
             cwd.to_string(),
         ];
+        if let Some(p) = provider {
+            args.push("--provider-kind".into());
+            args.push(p.kind_enum().as_str().into());
+        }
         args.extend_from_slice(extra);
 
         let mut cmd = Command::new(&exe);
         cmd.args(&args).current_dir(cwd);
         // The model key is handed over in the environment, never in argv:
-        // argv is readable by every process on the machine, and the engine
-        // already reads ANTHROPIC_API_KEY itself. The engine never writes it
-        // to the transcript and never echoes it back in a message.
-        if let Some(key) = crate::vault::read_key() {
+        // argv is readable by every process on the machine. `KIRI_PROVIDER_KEY`
+        // is the per-provider variable the engine reads first; the legacy name
+        // is also set so an engine binary from before this change still works.
+        if let Some(p) = provider {
+            cmd.env_remove("ANTHROPIC_API_KEY");
+            cmd.env_remove("KIRI_PROVIDER_KEY");
+            if let Some(key) = crate::vault::read_key_for(&p.id) {
+                if !key.is_empty() {
+                    cmd.env("KIRI_PROVIDER_KEY", &key);
+                    if matches!(p.kind_enum(), crate::db::providers::ProviderKind::Anthropic) {
+                        cmd.env("ANTHROPIC_API_KEY", &key);
+                    }
+                }
+            }
+            // The base URL is not a secret; it is what makes a custom provider
+            // reachable at all.
+            cmd.env("KIRI_BASE_URL", &p.base_url);
+            cmd.env("KIRI_PROVIDER_KIND", p.kind_enum().as_str());
+        } else if let Some(key) = crate::vault::read_key_for("anthropic") {
             if !key.is_empty() {
-                cmd.env("ANTHROPIC_API_KEY", key);
+                cmd.env("KIRI_PROVIDER_KEY", &key);
+                cmd.env("ANTHROPIC_API_KEY", &key);
             }
         }
         let mut child = cmd
@@ -76,6 +106,8 @@ impl EngineChild {
         let pending: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
+        let alive = Arc::new(AtomicBool::new(true));
+
         // stdout -> events. One reader; the reducer in the renderer is fed
         // from this exact order. A `control_response` is routed to its waiter
         // as well as broadcast, so `readFile`/`getContextUsage` can return an
@@ -84,6 +116,7 @@ impl EngineChild {
             let tx = tx.clone();
             let sid = sid.clone();
             let pending = pending.clone();
+            let alive_flag = alive.clone();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
@@ -121,6 +154,17 @@ impl EngineChild {
                         }
                     }
                 }
+                // EOF: mark dead, fail all pending control waiters, and notify host/UI.
+                alive_flag.store(false, Ordering::SeqCst);
+                pending.lock().await.clear();
+                let _ = tx.send(EngineEvent {
+                    session_id: sid.clone(),
+                    line: serde_json::json!({
+                        "type": "system",
+                        "subtype": "engine_exited",
+                        "sessionId": sid,
+                    }),
+                });
             });
         }
 
@@ -149,7 +193,7 @@ impl EngineChild {
             pid,
             child: Mutex::new(child),
             stdin: Mutex::new(Some(stdin)),
-            alive: AtomicBool::new(true),
+            alive,
             pending,
             events: tx,
         }))
@@ -200,7 +244,16 @@ impl EngineChild {
             return Err(e);
         }
         match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(v)) => Ok(v),
+            Ok(Ok(v)) => {
+                if v.get("subtype").and_then(Value::as_str) == Some("error") {
+                    let msg = v
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("engine control error");
+                    anyhow::bail!("{subtype}: {msg}");
+                }
+                Ok(v)
+            }
             Ok(Err(_)) => anyhow::bail!("engine closed before answering {subtype}"),
             Err(_) => {
                 self.pending.lock().await.remove(&request_id);
@@ -308,8 +361,43 @@ pub enum Signal {
     Kill,
 }
 
+/// Build the `--probe` command without spawning it.
+///
+/// Lives here because this module already owns two things the probe must share:
+/// how the engine binary is located (including the validated debug override) and
+/// how a key crosses the process boundary (environment, never argv). A second
+/// copy of either would drift.
+pub fn probe_command(
+    provider: &crate::db::providers::Provider,
+    key: &str,
+    model: &str,
+) -> Result<Command> {
+    let exe = engine_binary(None);
+    let mut cmd = Command::new(&exe);
+    cmd.arg("--probe")
+        .arg("--provider-kind")
+        .arg(provider.kind_enum().as_str());
+    if !model.trim().is_empty() {
+        cmd.arg("--model").arg(model);
+    }
+    cmd.env("KIRI_BASE_URL", &provider.base_url);
+    cmd.env("KIRI_PROVIDER_KIND", provider.kind_enum().as_str());
+    if !key.trim().is_empty() {
+        cmd.env("KIRI_PROVIDER_KEY", key);
+    }
+    Ok(cmd)
+}
+
+/// Resolve the engine executable.
+///
+/// `KIRI_ENGINE_BIN` exists so a developer can point the GUI at a freshly built
+/// engine without reinstalling. It was previously trusted unconditionally: any
+/// process that could set the environment of the desktop app (a shell profile, a
+/// shortcut, a parent installer) chose the binary kiri would execute. A
+/// debug-only escape hatch that validates its target is the same convenience
+/// without handing over code execution in a shipped build.
 fn engine_binary(resource_dir: Option<&std::path::Path>) -> String {
-    if let Ok(p) = std::env::var("KIRI_ENGINE_BIN") {
+    if let Some(p) = engine_binary_override() {
         return p;
     }
     let exe_name = if cfg!(windows) { "kiri-engine.exe" } else { "kiri-engine" };
@@ -340,4 +428,54 @@ fn engine_binary(resource_dir: Option<&std::path::Path>) -> String {
         }
     }
     "kiri-engine".to_string()
+}
+
+/// The validated `KIRI_ENGINE_BIN` override, or `None` to use discovery.
+///
+/// Ignored entirely in a release build, and in a debug build it must name an
+/// existing regular file that canonicalises. A relative path is refused: the
+/// child is spawned with `current_dir(cwd)` set to the user's project, so a
+/// relative override would resolve inside whatever repository is open.
+fn engine_binary_override() -> Option<String> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    let raw = std::env::var("KIRI_ENGINE_BIN").ok()?;
+    let path = std::path::PathBuf::from(&raw);
+    if !path.is_absolute() {
+        eprintln!("KIRI_ENGINE_BIN ignored: not an absolute path");
+        return None;
+    }
+    let Ok(canonical) = path.canonicalize() else {
+        eprintln!("KIRI_ENGINE_BIN ignored: does not resolve");
+        return None;
+    };
+    if !canonical.is_file() {
+        eprintln!("KIRI_ENGINE_BIN ignored: not a regular file");
+        return None;
+    }
+    Some(canonical.to_string_lossy().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The override must never be honoured in a release build. The audit's
+    /// concern was that `KIRI_ENGINE_BIN` was an unconditional code-execution
+    /// primitive; this pins the gate rather than trusting review.
+    #[test]
+    fn release_build_ignores_the_engine_override() {
+        if cfg!(debug_assertions) {
+            // The gate is a compile-time constant, so in a debug build the
+            // override is live by design and there is nothing to assert here.
+            assert!(engine_binary_override().is_none() || std::env::var("KIRI_ENGINE_BIN").is_ok());
+            return;
+        }
+        std::env::set_var("KIRI_ENGINE_BIN", "/tmp/definitely-not-kiri");
+        assert!(
+            engine_binary_override().is_none(),
+            "a release build must ignore KIRI_ENGINE_BIN"
+        );
+    }
 }

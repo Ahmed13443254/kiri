@@ -42,10 +42,21 @@ impl Host {
     /// the product's only realtime mechanism: the pipe writes, the host reads.
     pub fn start_pump(self: &Arc<Self>, app: AppHandle) {
         let mut rx = self.events.subscribe();
+        let host = self.clone();
         tauri::async_runtime::spawn(async move {
             loop {
                 match rx.recv().await {
                     Ok(ev) => {
+                        let is_exit = ev.line.get("type").and_then(|v| v.as_str()) == Some("system")
+                            && ev.line.get("subtype").and_then(|v| v.as_str())
+                                == Some("engine_exited");
+                        if is_exit {
+                            host.remove_child(&ev.session_id).await;
+                            let _ = app.emit(
+                                "engine://exited",
+                                json!({"sessionId": ev.session_id}),
+                            );
+                        }
                         let _ = app.emit(
                             "engine://event",
                             json!({"sessionId": ev.session_id, "line": ev.line}),

@@ -55,6 +55,9 @@ pub struct SessionConfig {
     pub one_shot_prompt: Option<String>,
     pub api_key: String,
     pub base_url: String,
+    /// Which wire protocol `base_url` speaks. Defaults to Anthropic so an
+    /// older host that passes no flag keeps working unchanged.
+    pub provider_kind: crate::api::ProviderKind,
 }
 
 impl SessionConfig {
@@ -87,10 +90,29 @@ pub fn from_cli(c: Cli) -> Result<SessionConfig> {
         .or_else(|| std::env::var("KIRI_EFFORT").ok())
         .unwrap_or_else(|| "high".to_string());
 
-    let api_key = std::env::var("ANTHROPIC_API_KEY").unwrap_or_default();
+    // `KIRI_PROVIDER_KEY` wins over the legacy variable: the host injects it per
+    // provider, and a stale `ANTHROPIC_API_KEY` in the user's shell must not
+    // silently authenticate a different vendor.
+    let api_key = std::env::var("KIRI_PROVIDER_KEY")
+        .or_else(|_| std::env::var("ANTHROPIC_API_KEY"))
+        .unwrap_or_default();
+
+    let provider_kind = c
+        .provider_kind
+        .clone()
+        .or_else(|| std::env::var("KIRI_PROVIDER_KIND").ok())
+        .map(|s| crate::api::ProviderKind::parse(&s))
+        .unwrap_or(crate::api::ProviderKind::Anthropic);
+
+    // An OpenAI-compatible base usually already ends in `/v1`; the default is
+    // vendor-specific, so pick it by protocol rather than always assuming
+    // Anthropic's host.
     let base_url = std::env::var("KIRI_BASE_URL")
         .or_else(|_| std::env::var("ANTHROPIC_BASE_URL"))
-        .unwrap_or_else(|_| crate::api::DEFAULT_BASE.to_string());
+        .unwrap_or_else(|_| match provider_kind {
+            crate::api::ProviderKind::OpenAi => crate::api::DEFAULT_OPENAI_BASE.to_string(),
+            crate::api::ProviderKind::Anthropic => crate::api::DEFAULT_BASE.to_string(),
+        });
 
     // Resuming reuses the source transcript's own id, so the transcript on disk stays
     // one session and the GUI's `sessions` row keeps pointing at it. Forking is the
@@ -141,6 +163,7 @@ pub fn from_cli(c: Cli) -> Result<SessionConfig> {
         one_shot_prompt: c.prompt,
         api_key,
         base_url,
+        provider_kind,
     })
 }
 

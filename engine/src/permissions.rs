@@ -158,17 +158,24 @@ impl Rule {
 fn rule_text_for(tool: &str, input: &Value) -> String {
     let field = match tool {
         "Bash" => "command",
-        "Read" | "Write" | "Edit" | "NotebookEdit" | "NotebookRead" => "file_path",
+        "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "NotebookRead" => "file_path",
         "Glob" => "pattern",
-        "Grep" => "pattern",
+        "Grep" => "path",
         "WebFetch" => "url",
         _ => return input.to_string(),
     };
-    input
+    let val = input
         .get(field)
         .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string()
+        .unwrap_or_default();
+    if matches!(
+        tool,
+        "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "NotebookRead" | "Grep"
+    ) {
+        val.replace('\\', "/")
+    } else {
+        val.to_string()
+    }
 }
 
 /// Tool namespacing: `mcp__server__tool`, plain tool names, and `*`.
@@ -529,9 +536,17 @@ pub fn bash_is_read_only(cmd: &str) -> bool {
     const READ_ONLY: &[&str] = &[
         "ls", "cat", "pwd", "head", "tail", "wc", "grep", "rg", "find", "which", "echo",
         "git status", "git log", "git diff", "git show", "git branch", "node --version",
-        "npm --version", "cargo --version", "rustc --version", "printenv", "stat", "file",
+        "npm --version", "cargo --version", "rustc --version", "stat", "file",
         "tree", "du", "df", "date", "whoami", "env",
     ];
+    // `printenv` and bare `env` dump every inherited variable — including the
+    // provider API key the host injects. They are not read-only *in effect*:
+    // one allowed call exfiltrates the credential into the transcript.
+    // `env` stays listed because the arm below keeps it to `NAME=VALUE` pairs,
+    // which never prints the inherited environment.
+    if c == "printenv" || c.starts_with("printenv ") {
+        return false;
+    }
     let Some(head) = READ_ONLY
         .iter()
         .find(|r| c == **r || c.starts_with(&format!("{r} ")))
@@ -549,6 +564,9 @@ pub fn bash_is_read_only(cmd: &str) -> bool {
                     *t,
                     "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir"
                         | "-fprint" | "-fprint0" | "-fprintf"
+                        // `-fls` is the same write-to-file primitive as
+                        // `-fprintf` and was missing from the original list.
+                        | "-fls"
                 )
             }) {
                 return false;
@@ -685,6 +703,12 @@ mod tests {
             "date -s 2020-01-01",
             "ls\nrm -rf build",
             "cat foo < bar",
+            // `printenv` and `find -fls` leak or write through verbs that were
+            // previously auto-allowed as read-only.
+            "printenv",
+            "printenv ANTHROPIC_API_KEY",
+            "printenv KIRI_PROVIDER_KEY",
+            "find . -fls /tmp/leak.txt",
         ] {
             let v = bash(cmd, Mode::Default, &[], None);
             assert_eq!(v.decision, Decision::Ask, "{cmd:?}: {}", v.reason);

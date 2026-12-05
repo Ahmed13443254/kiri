@@ -107,6 +107,7 @@ pub async fn read_messages(
         .read(&scope, |conn| {
             Ok(transcript::read_messages(
                 conn,
+                &scope,
                 &session_id,
                 limit.unwrap_or(200),
                 before_rowid,
@@ -236,6 +237,7 @@ pub async fn spawn_session(
     permission_mode: Option<String>,
     resume: Option<String>,
     fork_of: Option<String>,
+    provider_id: Option<String>,
     host: State<'_, Arc<Host>>,
 ) -> Result<Value, String> {
     let db = host.db.clone();
@@ -306,8 +308,32 @@ pub async fn spawn_session(
     }
 
     let resource_dir = app.path().resource_dir().ok();
-    let child = EngineChild::spawn(&id, &workdir, &extra, resource_dir.as_deref())
-        .map_err(|e| e.to_string())?;
+    // Which endpoint this session talks to. `provider_id` lets the renderer pin
+    // a provider for one session; otherwise the installation's active provider
+    // applies. Read under the db lock and dropped before spawning, so a
+    // keychain round-trip never happens while the connection is held.
+    let provider = {
+        let scope = Scope::root();
+        let id = provider_id
+            .clone()
+            .or_else(|| {
+                db.read(&scope, |c| Ok(crate::db::providers::active_id(c)))
+                    .unwrap_or(None)
+            });
+        db.read(&scope, |c| match id {
+            Some(pid) => Ok(crate::db::providers::get(c, &pid)?),
+            None => Ok(crate::db::providers::active(c)?),
+        })
+        .map_err(|e| e.to_string())?
+    };
+    let child = EngineChild::spawn(
+        &id,
+        &workdir,
+        &extra,
+        resource_dir.as_deref(),
+        provider.as_ref(),
+    )
+    .map_err(|e| e.to_string())?;
 
     // A fresh subscription for this host's pump: the engine stream reaches the
     // renderer as soon as the child exists, `system:init` included. The same
@@ -433,6 +459,8 @@ pub async fn send_prompt(
             .ok()
             .flatten()
     };
+    child.send_user_prompt(&text).await.map_err(|e| e.to_string())?;
+
     if let Ok(live) = host.live.lock() {
         if let Some(l) = live.get(&session_id) {
             if let Some((model, effort, mode)) = ctx {
@@ -443,7 +471,7 @@ pub async fn send_prompt(
         }
     }
 
-    child.send_user_prompt(&text).await.map_err(|e| e.to_string())
+    Ok(())
 }
 
 #[tauri::command]
@@ -503,6 +531,35 @@ pub async fn answer_permission(
     if let Some(r) = response.clone() {
         extra["response"] = Value::String(r);
     }
+    let scope = Scope::root();
+    if answers.is_some() || response.is_some() {
+        let payload = json!({"answers": answers.clone().unwrap_or(Value::Null), "response": response.clone()});
+        host.db
+            .write(&scope, |tx| {
+                let won = crate::db::decisions::answer_question(tx, &request_id, &payload)?;
+                if !won {
+                    return Err(anyhow::anyhow!("too_late"));
+                }
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?;
+    } else if matches!(behavior.as_str(), "allow" | "deny") {
+        host.db
+            .write(&scope, |tx| {
+                let won = crate::db::decisions::resolve(
+                    tx,
+                    &request_id,
+                    if behavior == "allow" { "allowed" } else { "denied" },
+                    message.as_deref(),
+                )?;
+                if !won {
+                    return Err(anyhow::anyhow!("too_late"));
+                }
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?;
+    }
+
     child
         .answer_permission(&request_id, &behavior, extra)
         .await
@@ -542,35 +599,6 @@ pub async fn answer_permission(
             }
         }
     }
-
-    let scope = Scope::root();
-    if answers.is_some() || response.is_some() {
-        let payload = json!({"answers": answers.unwrap_or(Value::Null), "response": response});
-        host.db
-            .write(&scope, |tx| {
-                let won = crate::db::decisions::answer_question(tx, &request_id, &payload)?;
-                if !won {
-                    return Err(anyhow::anyhow!("too_late"));
-                }
-                Ok(())
-            })
-            .map_err(|e| e.to_string())?;
-    } else if matches!(behavior.as_str(), "allow" | "deny") {
-        host.db
-            .write(&scope, |tx| {
-                let won = crate::db::decisions::resolve(
-                    tx,
-                    &request_id,
-                    if behavior == "allow" { "allowed" } else { "denied" },
-                    message.as_deref(),
-                )?;
-                if !won {
-                    return Err(anyhow::anyhow!("too_late"));
-                }
-                Ok(())
-            })
-            .map_err(|e| e.to_string())?;
-    }
     Ok(())
 }
 
@@ -584,10 +612,18 @@ pub async fn set_permission_mode(
         .child(&session_id)
         .await
         .ok_or_else(|| format!("no live engine for session {session_id}"))?;
-    let request_id = format!("mode-{}", uuid::Uuid::new_v4().simple());
     child
-        .control(&request_id, "setPermissionMode", json!({"mode": mode}))
+        .request("setPermissionMode", json!({"mode": mode}), Duration::from_secs(10))
         .await
+        .map_err(|e| e.to_string())?;
+    host.db
+        .write(&Scope::root(), |tx| {
+            tx.execute(
+                "update sessions set permission_mode = ?1 where id = ?2",
+                rusqlite::params![mode, session_id],
+            )?;
+            Ok(())
+        })
         .map_err(|e| e.to_string())
 }
 
@@ -602,14 +638,22 @@ pub async fn set_model(
         .child(&session_id)
         .await
         .ok_or_else(|| format!("no live engine for session {session_id}"))?;
-    let request_id = format!("model-{}", uuid::Uuid::new_v4().simple());
     child
-        .control(
-            &request_id,
+        .request(
             "setModel",
             json!({"model": model, "effort": effort}),
+            Duration::from_secs(10),
         )
         .await
+        .map_err(|e| e.to_string())?;
+    host.db
+        .write(&Scope::root(), |tx| {
+            tx.execute(
+                "update sessions set model = ?1, effort = coalesce(?2, effort) where id = ?3",
+                rusqlite::params![model, effort, session_id],
+            )?;
+            Ok(())
+        })
         .map_err(|e| e.to_string())
 }
 
@@ -739,9 +783,94 @@ pub async fn export_session(
         .map_err(|e| e.to_string())
 }
 
+/// Write an exported transcript to disk.
+///
+/// This used to be `std::fs::write(path, content)` with both arguments chosen by
+/// the renderer: an arbitrary-file-write primitive reachable from any renderer
+/// compromise (or from model output that reaches an export button). The scope is
+/// now enforced here, in the host, because the renderer's own checks are
+/// advisory once the IPC boundary is crossed.
 #[tauri::command]
 pub async fn write_export(path: String, content: String) -> Result<(), String> {
-    std::fs::write(&path, content).map_err(|e| e.to_string())
+    let target = safe_export_path(&path).map_err(|e| e.to_string())?;
+    if content.len() > MAX_EXPORT_BYTES {
+        return Err(format!(
+            "export is {} bytes; the limit is {MAX_EXPORT_BYTES}",
+            content.len()
+        ));
+    }
+    std::fs::write(&target, content).map_err(|e| e.to_string())
+}
+
+/// 32 MiB. A transcript export is text and a long session is a few hundred KiB;
+/// a ceiling this far above real use only ever stops an accident or an abuse.
+const MAX_EXPORT_BYTES: usize = 32 * 1024 * 1024;
+
+/// Resolve and vet an export destination.
+///
+/// Allowed: an existing directory under the user's home that is a normal
+/// documents/download area, and only a plain file name inside it. Refused:
+/// relative paths, paths outside home, executable and script extensions,
+/// anything inside `.git` or a config directory, and symlinks (a symlink is how
+/// a "safe" path becomes an unsafe one after the check).
+fn safe_export_path(raw: &str) -> anyhow::Result<std::path::PathBuf> {
+    use anyhow::{bail, Context};
+
+    let path = std::path::PathBuf::from(raw);
+    if !path.is_absolute() {
+        bail!("export path must be absolute");
+    }
+    if path.components().any(|c| c.as_os_str() == "..") {
+        bail!("export path must not contain ..");
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("export path has no file name")?;
+
+    // Extension allowlist rather than a blocklist: a blocklist has to name every
+    // executable form on every platform, and this only has to name the four
+    // things an export actually is.
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !matches!(ext.as_str(), "md" | "markdown" | "txt" | "json") {
+        bail!("export must be .md, .markdown, .txt or .json");
+    }
+
+    let home = dirs::home_dir().context("no home directory")?;
+    let home = home.canonicalize().unwrap_or(home);
+    let parent = path.parent().context("export path has no parent")?;
+    let parent = parent
+        .canonicalize()
+        .with_context(|| format!("export directory does not exist: {}", parent.display()))?;
+    if !parent.starts_with(&home) {
+        bail!("export directory must be inside your home folder");
+    }
+
+    // Refuse dot-directories: `~/.ssh/authorized_keys.md` is still a config file
+    // an attacker would love to reach, and no user exports into one by accident.
+    for component in parent.components() {
+        let name = component.as_os_str().to_string_lossy();
+        if name.starts_with('.') && name != "." && name != ".." {
+            bail!("export directory must not be a hidden or config directory");
+        }
+    }
+
+    let target = parent.join(file_name);
+    // A pre-existing symlink or hardlink at the destination would redirect the
+    // write; refuse rather than follow.
+    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() {
+            bail!("refusing to write through a symlink");
+        }
+        if !meta.is_file() {
+            bail!("export destination is not a regular file");
+        }
+    }
+    Ok(target)
 }
 
 /// `readFile` through the engine's own path rules: attachments and the diff
@@ -759,14 +888,15 @@ pub async fn read_file(
         .child(&session_id)
         .await
         .ok_or_else(|| format!("no live engine for session {session_id}"))?;
-    child
+    let reply = child
         .request(
             "readFile",
             json!({"path": path, "offset": offset, "limit": limit}),
             Duration::from_secs(30),
         )
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    Ok(reply.get("response").cloned().unwrap_or(reply))
 }
 
 // ---- settings console (S14), task/MCP panel (S10), resume & fork picker (S09) ----
@@ -856,22 +986,265 @@ pub async fn list_memory(project_id: String, host: State<'_, Arc<Host>>) -> Resu
 #[tauri::command]
 pub async fn vault_status(host: State<'_, Arc<Host>>) -> Result<Value, String> {
     Ok(json!({
-        "present": host.vault.is_present(),
+        "present": host.vault.is_present("anthropic"),
         "backend": host.vault.backend(),
+        "available": host.vault.is_available(),
         "hasEnvKey": std::env::var("ANTHROPIC_API_KEY").map(|s| !s.trim().is_empty()).unwrap_or(false),
     }))
 }
 
 #[tauri::command]
-pub async fn vault_set_key(key: String, host: State<'_, Arc<Host>>) -> Result<Value, String> {
-    host.vault.set(&key)?;
-    Ok(json!({"present": host.vault.is_present()}))
+pub async fn vault_set_key(
+    key: String,
+    provider_id: Option<String>,
+    host: State<'_, Arc<Host>>,
+) -> Result<Value, String> {
+    let pid = provider_id.unwrap_or_else(|| "anthropic".to_string());
+    host.vault.set(&pid, &key)?;
+    Ok(json!({"present": host.vault.is_present(&pid), "provider_id": pid}))
 }
 
 #[tauri::command]
-pub async fn vault_clear(host: State<'_, Arc<Host>>) -> Result<Value, String> {
-    host.vault.clear()?;
-    Ok(json!({"present": false}))
+pub async fn vault_clear(
+    provider_id: Option<String>,
+    host: State<'_, Arc<Host>>,
+) -> Result<Value, String> {
+    let pid = provider_id.unwrap_or_else(|| "anthropic".to_string());
+    host.vault.clear(&pid)?;
+    Ok(json!({"present": false, "provider_id": pid}))
+}
+
+// ---- providers (S14) ----
+//
+// The renderer owns the form and the validation messages; the host owns the
+// table and the keychain. Every response carries `key_present` and never a key.
+
+/// One row as the renderer sees it, with its keychain presence resolved.
+fn provider_json(host: &Host, p: &crate::db::providers::Provider) -> Value {
+    p.to_json(host.vault.is_present(&p.id))
+}
+
+#[tauri::command]
+pub async fn list_providers(host: State<'_, Arc<Host>>) -> Result<Value, String> {
+    let scope = Scope::root();
+    let rows = host
+        .db
+        .read(&scope, |c| Ok(crate::db::providers::list(c)?))
+        .map_err(|e| e.to_string())?;
+    // Seed on read rather than at migration time: a row the user deleted must
+    // stay deleted, and `seed_builtin` only ever inserts what is missing.
+    let _ = host
+        .db
+        .write(&scope, |tx| Ok(crate::db::providers::seed_builtin(tx)?));
+    let rows = if rows.is_empty() {
+        host.db
+            .read(&scope, |c| Ok(crate::db::providers::list(c)?))
+            .map_err(|e| e.to_string())?
+    } else {
+        rows
+    };
+    let ids: Vec<String> = rows.iter().map(|p| p.id.clone()).collect();
+    host.vault.probe(&ids);
+    let out: Vec<Value> = rows.iter().map(|p| provider_json(&host, p)).collect();
+    Ok(json!({
+        "providers": out,
+        "active": host.db
+            .read(&scope, |c| Ok(crate::db::providers::active(c)?.map(|p| p.id)))
+            .map_err(|e| e.to_string())?,
+    }))
+}
+
+/// Insert or update a provider, and optionally its key.
+///
+/// The key is optional and separate on purpose: editing a base URL must not
+/// require re-typing a credential, and an empty key means "keep what is stored",
+/// not "erase it". Erasing is `delete_provider` or an explicit empty save on a
+/// brand-new provider.
+#[tauri::command]
+pub async fn save_provider(
+    provider: Value,
+    api_key: Option<String>,
+    host: State<'_, Arc<Host>>,
+) -> Result<Value, String> {
+    let scope = Scope::root();
+    let id = provider
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if id.is_empty() {
+        return Err("provider id is required".into());
+    }
+    let p = crate::db::providers::Provider {
+        id: id.clone(),
+        name: provider
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        kind: provider
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("anthropic")
+            .to_string(),
+        base_url: provider
+            .get("base_url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        default_model: provider
+            .get("default_model")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        models: provider
+            .get("models")
+            .cloned()
+            .filter(Value::is_array)
+            .unwrap_or_else(|| json!([])),
+        is_builtin: provider
+            .get("is_builtin")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    };
+    host.db
+        .write(&scope, |tx| Ok(crate::db::providers::upsert(tx, &p)?))
+        .map_err(|e| e.to_string())?;
+
+    if let Some(key) = api_key {
+        if !key.trim().is_empty() {
+            host.vault.set(&id, &key)?;
+        }
+    }
+    let saved = host
+        .db
+        .read(&scope, |c| Ok(crate::db::providers::get(c, &id)?))
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "provider vanished after save".to_string())?;
+    Ok(provider_json(&host, &saved))
+}
+
+/// Remove a provider and its key. Refuses the last one: an install with no
+/// provider cannot start a session and has no UI path back to a working state.
+#[tauri::command]
+pub async fn delete_provider(
+    provider_id: String,
+    host: State<'_, Arc<Host>>,
+) -> Result<Value, String> {
+    let scope = Scope::root();
+    let count = host
+        .db
+        .read(&scope, |c| Ok(crate::db::providers::count(c)?))
+        .map_err(|e| e.to_string())?;
+    if count <= 1 {
+        return Err("the last provider cannot be deleted".into());
+    }
+    host.db
+        .write(&scope, |tx| Ok(crate::db::providers::delete(tx, &provider_id)?))
+        .map_err(|e| e.to_string())?;
+    // Drop the credential with the row. A key left behind is a secret with no
+    // owner that nothing will ever clean up.
+    let _ = host.vault.clear(&provider_id);
+    // If that was the active provider, point at a survivor.
+    let active = host
+        .db
+        .read(&scope, |c| Ok(crate::db::providers::active(c)?))
+        .map_err(|e| e.to_string())?;
+    if let Some(p) = &active {
+        let _ = host
+            .db
+            .write(&scope, |tx| Ok(crate::db::providers::set_active(tx, &p.id)?));
+    }
+    Ok(json!({"deleted": provider_id, "active": active.map(|p| p.id)}))
+}
+
+#[tauri::command]
+pub async fn set_active_provider(
+    provider_id: String,
+    host: State<'_, Arc<Host>>,
+) -> Result<Value, String> {
+    let scope = Scope::root();
+    host.db
+        .write(&scope, |tx| Ok(crate::db::providers::set_active(tx, &provider_id)?))
+        .map_err(|e| e.to_string())?;
+    Ok(json!({"active": provider_id}))
+}
+
+#[tauri::command]
+pub async fn get_active_provider(host: State<'_, Arc<Host>>) -> Result<Value, String> {
+    let scope = Scope::root();
+    let p = host
+        .db
+        .read(&scope, |c| Ok(crate::db::providers::active(c)?))
+        .map_err(|e| e.to_string())?;
+    Ok(match p {
+        Some(p) => provider_json(&host, &p),
+        None => Value::Null,
+    })
+}
+
+/// Ask the provider whether the configured key works.
+///
+/// One cheap request, no streaming, and the response body is clipped before it
+/// can reach the renderer: a provider's 401 body sometimes echoes part of the
+/// key back, and that must not land in a UI log.
+#[tauri::command]
+pub async fn test_provider(
+    provider_id: String,
+    host: State<'_, Arc<Host>>,
+) -> Result<Value, String> {
+    let scope = Scope::root();
+    let p = host
+        .db
+        .read(&scope, |c| Ok(crate::db::providers::get(c, &provider_id)?))
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no such provider: {provider_id}"))?;
+    let Some(key) = host.vault.get(&provider_id) else {
+        return Ok(json!({
+            "ok": false,
+            "status": Value::Null,
+            "message": "no API key stored for this provider",
+        }));
+    };
+    let model = if p.default_model.trim().is_empty() {
+        p.models
+            .get(0)
+            .and_then(|m| m.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    } else {
+        p.default_model.clone()
+    };
+    Ok(crate::engine::probe::probe(&p, &key, &model).await)
+}
+
+/// The model ids this provider advertises.
+///
+/// Read from the provider's own `/models` endpoint when it has one, falling back
+/// to the ids the user typed. A gateway that does not implement `/models` is
+/// normal, not an error.
+#[tauri::command]
+pub async fn list_models(
+    provider_id: String,
+    host: State<'_, Arc<Host>>,
+) -> Result<Value, String> {
+    let scope = Scope::root();
+    let p = host
+        .db
+        .read(&scope, |c| Ok(crate::db::providers::get(c, &provider_id)?))
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no such provider: {provider_id}"))?;
+    let key = host.vault.get(&provider_id);
+    let live = crate::engine::probe::list_models(&p, key.as_deref()).await;
+    Ok(json!({
+        "configured": p.models,
+        "live": live,
+    }))
 }
 
 #[tauri::command]
@@ -925,6 +1298,26 @@ pub async fn list_transcripts(project_id: String, host: State<'_, Arc<Host>>) ->
     Ok(Value::Array(crate::engine::ingester::list_transcripts(std::path::Path::new(&path))))
 }
 
+/// Checkpoint rows belong to a session, and a session belongs to a project.
+/// Looking them up by session id alone let one project's window list and restore
+/// another project's files — the id is a filename component, not a secret.
+fn assert_session_in_scope(
+    conn: &rusqlite::Connection,
+    scope: &Scope,
+    session_id: &str,
+) -> anyhow::Result<()> {
+    let project = scope.project_id().unwrap_or("");
+    let n: i64 = conn.query_row(
+        "select count(*) from sessions where id = ?1 and project_id = ?2",
+        rusqlite::params![session_id, project],
+        |r| r.get(0),
+    )?;
+    if n == 0 {
+        return Err(crate::db::ScopeError::OutOfScope(session_id.to_string()).into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn list_checkpoints(
     project_id: String,
@@ -934,6 +1327,7 @@ pub async fn list_checkpoints(
     let scope = Scope::read(project_id);
     host.db
         .read(&scope, |c| {
+            assert_session_in_scope(c, &scope, &session_id)?;
             Ok(crate::db::checkpoints::list_checkpoints(c, &session_id)?)
         })
         .map(|rows| Value::Array(rows))
@@ -950,6 +1344,7 @@ pub async fn checkpoint_diff(
     let scope = Scope::read(project_id);
     host.db
         .read(&scope, |c| {
+            assert_session_in_scope(c, &scope, &session_id)?;
             let row = c.query_row(
                 "select c.path, c.existed_pre, b.body
                    from file_checkpoints c
@@ -986,6 +1381,7 @@ pub async fn restore_checkpoint_file(
     let scope = Scope::write_all(Scope::read(project_id));
     host.db
         .write(&scope, |tx| {
+            assert_session_in_scope(tx, &scope, &session_id)?;
             let (path, existed_pre, body) = tx.query_row(
                 "select c.path, c.existed_pre, b.body
                    from file_checkpoints c
@@ -1021,6 +1417,7 @@ pub async fn restore_checkpoint(
     let scope = Scope::write_all(Scope::read(project_id));
     host.db
         .write(&scope, |tx| {
+            assert_session_in_scope(tx, &scope, &session_id)?;
             let rows = crate::db::checkpoints::for_turn(tx, &session_id, turn_id)?;
             let mut written: Vec<String> = Vec::new();
             let mut deleted: Vec<String> = Vec::new();
@@ -1042,4 +1439,170 @@ pub async fn restore_checkpoint(
             Ok(json!({"written": written, "deleted": deleted}))
         })
         .map_err(|e| e.to_string())
+}
+
+/// Write an extension definition (`mcp`, `skill`, `agent`, or `tool`) into the
+/// project's `.kiri/` directory and reinitialize any live session for that project.
+#[tauri::command]
+pub async fn save_extension(
+    project_id: String,
+    kind: String,
+    payload: Value,
+    host: State<'_, Arc<Host>>,
+) -> Result<Value, String> {
+    let scope = Scope::read(project_id.clone());
+    let cwd = host
+        .db
+        .read(&scope, |c| {
+            let path: String = c.query_row(
+                "select path from projects where id = ?1",
+                [&project_id],
+                |r| r.get(0),
+            )?;
+            Ok(path)
+        })
+        .map_err(|e| e.to_string())?;
+    let kiri_dir = std::path::Path::new(&cwd).join(".kiri");
+    std::fs::create_dir_all(&kiri_dir).map_err(|e| e.to_string())?;
+
+    let created_path = match kind.as_str() {
+        "skill" => {
+            let name = payload
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "skill name is required".to_string())?;
+            let safe: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+            if safe.is_empty() {
+                return Err("skill name must contain alphanumeric characters".into());
+            }
+            let desc = payload.get("description").and_then(Value::as_str).unwrap_or("");
+            let body = payload.get("body").and_then(Value::as_str).unwrap_or("");
+            let tools = payload.get("allowedTools").and_then(Value::as_str).unwrap_or("");
+            let dir = kiri_dir.join("skills").join(&safe);
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let p = dir.join("SKILL.md");
+            let mut md = format!("---\nname: {safe}\ndescription: {desc}\n");
+            if !tools.trim().is_empty() {
+                md.push_str(&format!("allowed-tools: {}\n", tools.trim()));
+            }
+            md.push_str(&format!("---\n{body}\n"));
+            std::fs::write(&p, md).map_err(|e| e.to_string())?;
+            p
+        }
+        "agent" => {
+            let name = payload
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "agent name is required".to_string())?;
+            let safe: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+            if safe.is_empty() {
+                return Err("agent name must contain alphanumeric characters".into());
+            }
+            let desc = payload.get("description").and_then(Value::as_str).unwrap_or("");
+            let prompt = payload.get("prompt").and_then(Value::as_str).unwrap_or("");
+            let tools = payload.get("tools").and_then(Value::as_str).unwrap_or("");
+            let model = payload.get("model").and_then(Value::as_str).unwrap_or("");
+            let dir = kiri_dir.join("agents");
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let p = dir.join(format!("{safe}.md"));
+            let mut md = format!("---\nname: {safe}\ndescription: {desc}\n");
+            if !tools.trim().is_empty() {
+                md.push_str(&format!("tools: {}\n", tools.trim()));
+            }
+            if !model.trim().is_empty() {
+                md.push_str(&format!("model: {}\n", model.trim()));
+            }
+            md.push_str(&format!("---\n{prompt}\n"));
+            std::fs::write(&p, md).map_err(|e| e.to_string())?;
+            p
+        }
+        "tool" => {
+            let name = payload
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "tool name is required".to_string())?;
+            let safe: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+            if safe.is_empty() {
+                return Err("tool name must contain alphanumeric characters".into());
+            }
+            let desc = payload.get("description").and_then(Value::as_str).unwrap_or("");
+            let command = payload
+                .get("command")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "tool command is required".to_string())?;
+            let p = kiri_dir.join("tools.json");
+            let mut list: Vec<Value> = std::fs::read_to_string(&p)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            list.retain(|item| item.get("name").and_then(Value::as_str) != Some(safe.as_str()));
+            list.push(json!({
+                "name": safe,
+                "description": desc,
+                "command": command,
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "arg": { "type": "string", "description": "Optional argument ({{arg}})" }
+                    }
+                }
+            }));
+            std::fs::write(&p, serde_json::to_string_pretty(&list).unwrap_or_default())
+                .map_err(|e| e.to_string())?;
+            p
+        }
+        "mcp" => {
+            let name = payload
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "mcp server name is required".to_string())?;
+            let command = payload
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "mcp command is required".to_string())?;
+            let args: Vec<String> = payload
+                .get("args")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .split_whitespace()
+                .map(str::to_string)
+                .collect();
+            let p = kiri_dir.join("settings.local.json");
+            let mut obj: serde_json::Map<String, Value> = std::fs::read_to_string(&p)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            let mut servers = obj
+                .get("mcpServers")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            servers.retain(|s| s.get("name").and_then(Value::as_str) != Some(name));
+            servers.push(json!({
+                "name": name,
+                "type": "stdio",
+                "command": command,
+                "args": args,
+            }));
+            obj.insert("mcpServers".into(), Value::Array(servers));
+            std::fs::write(&p, serde_json::to_string_pretty(&obj).unwrap_or_default())
+                .map_err(|e| e.to_string())?;
+            p
+        }
+        other => return Err(format!("unsupported extension kind: {other}")),
+    };
+
+    sync_rules_to_engine(&host, &project_id).await;
+    Ok(json!({"ok": true, "path": created_path.to_string_lossy()}))
 }

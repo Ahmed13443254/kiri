@@ -1,69 +1,65 @@
-/* kiri design tokens, generated from replica/design/tokens.json.
-   Do not hand-edit values here: change the JSON, then re-run
-   python -I contrast.py replica/design/tokens.json
+/* kiri Design System Tokens — Obsidian Dark (default) & Crisp Slate Light */
 
-   Names are ROLES, not colours. replica-brand swaps the values in
-   tokens.json and this file is regenerated; the component layer never
-   learns a hex code. Light is the default; `data-theme="dark"` (or a
-   system preference, if the settings screen is set to follow it)
-   re-points the same names, so no component needs a dark variant. */
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
 
-:root {
-  color-scheme: light;
-
-  /* surfaces */
-  --k-bg: #f6f7f4;
-  --k-sunken: #edefea;
-  --k-surface: #ffffff;
-  --k-border: #dde0d9;
-  --k-border-strong: #77807a;
-  --k-border-input: #77807a;
+  /* surfaces — pure obsidian dark */
+  --k-bg: #070708;
+  --k-sunken: #0c0c0e;
+  --k-surface: #121215;
+  --k-surface-2: #19191d;
+  --k-surface-glass: rgba(7, 7, 8, 0.86);
+  --k-border: rgba(255, 255, 255, 0.08);
+  --k-border-strong: rgba(255, 255, 255, 0.16);
+  --k-border-input: rgba(255, 255, 255, 0.14);
 
   /* ink */
-  --k-text: #161a17;
-  --k-text-muted: #4c554f;
-  --k-text-faint: #5f6a63;
+  --k-text: #ffffff;
+  --k-text-muted: #a1a1aa;
+  --k-text-faint: #71717a;
 
   /* accent */
-  --k-accent: #2f45c8;
-  --k-accent-soft: #eaedfb;
+  --k-accent: #2f71e3;
+  --k-accent-strong: #2560c8;
+  --k-accent-soft: rgba(47, 113, 227, 0.16);
   --k-on-accent: #ffffff;
 
   /* status */
-  --k-danger: #a32a2a;
-  --k-danger-soft: #fbeded;
+  --k-danger: #f87171;
+  --k-danger-soft: rgba(239, 68, 68, 0.14);
   --k-on-danger: #ffffff;
-  --k-success: #146b42;
-  --k-success-soft: #e9f5ee;
-  --k-on-success: #ffffff;
-  --k-warning: #7a5200;
-  --k-warning-soft: #fbf3e2;
-  --k-on-warning: #ffffff;
+  --k-success: #34d399;
+  --k-success-soft: rgba(16, 185, 129, 0.14);
+  --k-on-success: #052e16;
+  --k-warning: #fbbf24;
+  --k-warning-soft: rgba(245, 158, 11, 0.14);
+  --k-on-warning: #1c1917;
 
-  /* type */
-  --k-font-sans: Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  --k-font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  /* typography */
+  --k-font-sans: "IBM Plex Sans Arabic", "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --k-font-mono: "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
   --k-text-xs: 12px;
-  --k-text-sm: 14px;
-  --k-text-base: 16px;
-  --k-text-lg: 20px;
-  --k-text-xl: 28px;
-  --k-text-2xl: 40px;
+  --k-text-sm: 13.5px;
+  --k-text-base: 15px;
+  --k-text-lg: 18px;
+  --k-text-xl: 24px;
+  --k-text-2xl: 32px;
 
   --k-leading-xs: 16px;
   --k-leading-sm: 20px;
-  --k-leading-base: 24px;
-  --k-leading-lg: 28px;
-  --k-leading-xl: 34px;
-  --k-leading-2xl: 44px;
+  --k-leading-base: 23px;
+  --k-leading-lg: 26px;
+  --k-leading-xl: 32px;
+  --k-leading-2xl: 40px;
 
   --k-weight-regular: 400;
   --k-weight-medium: 500;
   --k-weight-semibold: 600;
   --k-weight-bold: 700;
 
-  /* spacing, 4px base */
+  /* spacing */
   --k-space-0: 0;
   --k-space-1: 4px;
   --k-space-2: 8px;
@@ -77,150 +73,104 @@
   /* radius */
   --k-radius-sm: 6px;
   --k-radius-md: 10px;
-  --k-radius-lg: 16px;
+  --k-radius-lg: 14px;
+  --k-radius-xl: 18px;
   --k-radius-pill: 999px;
 
   /* elevation */
-  --k-shadow-card: 0 1px 2px rgba(16, 24, 40, 0.06), 0 1px 3px rgba(16, 24, 40, 0.10);
-  --k-shadow-pop: 0 12px 32px rgba(16, 24, 40, 0.16);
+  --k-shadow-card: 0 1px 3px rgba(0, 0, 0, 0.3), 0 0 0 1px rgba(255, 255, 255, 0.03);
+  --k-shadow-pop: 0 16px 40px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.08);
 }
 
-/* ---- dark ---- */
-
-[data-theme="dark"] {
-  color-scheme: dark;
-
-  --k-bg: #0f1211;
-  --k-sunken: #0a0c0b;
-  --k-surface: #161b19;
-  --k-border: #2a312d;
-  --k-border-strong: #79857e;
-  --k-border-input: #79857e;
-
-  --k-text: #e9edea;
-  --k-text-muted: #a6b0aa;
-  --k-text-faint: #8b968f;
-
-  --k-accent: #a9b8ff;
-  --k-accent-soft: #1b2144;
-  --k-on-accent: #10163a;
-
-  --k-danger: #ff9c9c;
-  --k-danger-soft: #2e1516;
-  --k-on-danger: #2a0b0b;
-  --k-success: #6de0a8;
-  --k-success-soft: #0f2a1e;
-  --k-on-success: #052114;
-  --k-warning: #f2c14e;
-  --k-warning-soft: #2a2110;
-  --k-on-warning: #241a02;
-}
-
-/* Follow the OS only when the settings screen asked for it
-   (`data-theme="system"` on <html>). An explicit choice wins. */
-[data-theme="system"] {
+[data-theme="light"] {
   color-scheme: light;
+
+  --k-bg: #ffffff;
+  --k-sunken: #f7f7f8;
+  --k-surface: #ffffff;
+  --k-surface-2: #f1f2f4;
+  --k-surface-glass: rgba(255, 255, 255, 0.88);
+  --k-border: #e4e4e7;
+  --k-border-strong: #d4d4d8;
+  --k-border-input: #d4d4d8;
+
+  --k-text: #0a0a0c;
+  --k-text-muted: #52525b;
+  --k-text-faint: #71717a;
+
+  --k-accent: #2f75c3;
+  --k-accent-strong: #245fa3;
+  --k-accent-soft: rgba(47, 117, 195, 0.12);
+  --k-on-accent: #ffffff;
+
+  --k-danger: #dc2626;
+  --k-danger-soft: #fef2f2;
+  --k-on-danger: #ffffff;
+  --k-success: #059669;
+  --k-success-soft: #ecfdf5;
+  --k-on-success: #ffffff;
+  --k-warning: #d97706;
+  --k-warning-soft: #fffbeb;
+  --k-on-warning: #ffffff;
+
+  --k-shadow-card: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --k-shadow-pop: 0 16px 36px rgba(15, 23, 42, 0.14);
 }
 
-@media (prefers-color-scheme: dark) {
+@media (prefers-color-scheme: light) {
   [data-theme="system"] {
-    color-scheme: dark;
-
-    --k-bg: #0f1211;
-    --k-sunken: #0a0c0b;
-    --k-surface: #161b19;
-    --k-border: #2a312d;
-    --k-border-strong: #79857e;
-    --k-border-input: #79857e;
-
-    --k-text: #e9edea;
-    --k-text-muted: #a6b0aa;
-    --k-text-faint: #8b968f;
-
-    --k-accent: #a9b8ff;
-    --k-accent-soft: #1b2144;
-    --k-on-accent: #10163a;
-
-    --k-danger: #ff9c9c;
-    --k-danger-soft: #2e1516;
-    --k-on-danger: #2a0b0b;
-    --k-success: #6de0a8;
-    --k-success-soft: #0f2a1e;
-    --k-on-success: #052114;
-    --k-warning: #f2c14e;
-    --k-warning-soft: #2a2110;
-    --k-on-warning: #241a02;
+    color-scheme: light;
+    --k-bg: #f8fafc;
+    --k-sunken: #f1f5f9;
+    --k-surface: #ffffff;
+    --k-surface-2: #f8fafc;
+    --k-surface-glass: rgba(255, 255, 255, 0.85);
+    --k-border: #e2e8f0;
+    --k-border-strong: #cbd5e1;
+    --k-border-input: #cbd5e1;
+    --k-text: #0f172a;
+    --k-text-muted: #475569;
+    --k-text-faint: #64748b;
+    --k-accent: #4f46e5;
+    --k-accent-strong: #4338ca;
+    --k-accent-soft: #eef2ff;
+    --k-on-accent: #ffffff;
+    --k-danger: #dc2626;
+    --k-danger-soft: #fef2f2;
+    --k-success: #059669;
+    --k-success-soft: #ecfdf5;
+    --k-warning: #d97706;
+    --k-warning-soft: #fffbeb;
+    --k-shadow-card: 0 1px 3px rgba(15, 23, 42, 0.06);
+    --k-shadow-pop: 0 16px 36px rgba(15, 23, 42, 0.14);
   }
 }
 
-/* ---- base ---- */
+*, *::before, *::after { box-sizing: border-box; }
 
-* {
-  box-sizing: border-box;
-}
-
-html,
-body,
-#root {
+html, body, #root {
   margin: 0;
   padding: 0;
-  height: 100%;
-}
-
-body {
+  block-size: 100%;
   background: var(--k-bg);
   color: var(--k-text);
   font-family: var(--k-font-sans);
   font-size: var(--k-text-sm);
   line-height: var(--k-leading-sm);
   -webkit-font-smoothing: antialiased;
-  text-rendering: optimizeLegibility;
 }
 
-/* The app is a desktop window: the shell owns scrolling, never the page. */
-body {
-  overflow: hidden;
-}
-
-code,
-kbd,
-pre,
-samp,
 .k-mono {
   font-family: var(--k-font-mono);
-  font-size: var(--k-text-xs);
-  line-height: var(--k-leading-xs);
+  font-size: 0.9em;
 }
 
-/* One visible focus treatment, everywhere, unless a surface opts out
-   with `:focus:not(:focus-visible)`. Never `outline: none` alone. */
+.k-scroll { scrollbar-width: thin; scrollbar-color: var(--k-border-strong) transparent; }
+.k-scroll::-webkit-scrollbar { width: 6px; height: 6px; }
+.k-scroll::-webkit-scrollbar-thumb { background: var(--k-border-strong); border-radius: 999px; }
+.k-scroll::-webkit-scrollbar-track { background: transparent; }
+
 :focus-visible {
   outline: 2px solid var(--k-accent);
   outline-offset: 2px;
-  border-radius: var(--k-radius-sm);
-}
-
-/* Motion is preference-aware. Everything the app animates has a
-   reduce-motion path; this is the global kill switch for the rest. */
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.001ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.001ms !important;
-    scroll-behavior: auto !important;
-  }
-}
-
-::selection {
-  background: var(--k-accent-soft);
-  color: var(--k-text);
-}
-
-/* Scrollbars are part of the window chrome on Windows, so they are
-   tokens too, not an OS fallback that clashes with the theme. */
-* {
-  scrollbar-width: thin;
-  scrollbar-color: var(--k-border-strong) transparent;
 }

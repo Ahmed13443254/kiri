@@ -14,15 +14,24 @@ use host::Host;
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_fs::init())
-        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let db = db::Db::open_default()?;
             let host = Host::new(db);
             host.start_pump(app.handle().clone());
             engine::schedule::spawn_all(host.clone());
             engine::watch::spawn_watch(host.clone());
-            host.vault.probe();
+            // The keychain probe needs the provider ids, and the migration has
+            // already seeded the built-ins by the time the app is set up.
+            let ids: Vec<String> = host
+                .db
+                .read(&db::Scope::root(), |c| {
+                    Ok(db::providers::list(c)?
+                        .into_iter()
+                        .map(|p| p.id)
+                        .collect::<Vec<_>>())
+                })
+                .unwrap_or_default();
+            host.vault.probe(&ids);
             app.manage(host);
             Ok(())
         })
@@ -56,6 +65,13 @@ pub fn run() {
             commands::vault_status,
             commands::vault_set_key,
             commands::vault_clear,
+            commands::list_providers,
+            commands::save_provider,
+            commands::delete_provider,
+            commands::set_active_provider,
+            commands::get_active_provider,
+            commands::test_provider,
+            commands::list_models,
             commands::list_subagents,
             commands::cost_rollup,
             commands::list_transcripts,
@@ -63,6 +79,7 @@ pub fn run() {
             commands::checkpoint_diff,
             commands::restore_checkpoint_file,
             commands::restore_checkpoint,
+            commands::save_extension,
         ])
         .build(tauri::generate_context!())
         .expect("error while building kiri")

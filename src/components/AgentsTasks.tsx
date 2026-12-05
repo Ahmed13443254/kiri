@@ -8,6 +8,7 @@ import { useEffect, useState } from "react";
 import { api, type SubagentRow, type TaskRow } from "../lib/engine";
 import { Badge, Button, EmptyState, Mono } from "./primitives";
 import { statusLabel } from "../lib/labels";
+import { currentLang, t, tf } from "../lib/i18n";
 import { useStore } from "../lib/store";
 
 interface McpServerRow {
@@ -35,13 +36,13 @@ export function AgentsTasks() {
         return;
       }
       try {
-        const [t, a] = await Promise.all([
+        const [nextTasks, nextAgents] = await Promise.all([
           api.listTasks(session.id),
           api.listSubagents(session.id),
         ]);
         if (alive) {
-          setTasks(t);
-          setAgents(a);
+          setTasks(nextTasks);
+          setAgents(nextAgents);
           setError(undefined);
         }
       } catch (e) {
@@ -49,10 +50,20 @@ export function AgentsTasks() {
       }
     }
     void load();
-    const timer = window.setInterval(() => void load(), 3000);
+    // Polling a panel nobody is looking at burns an IPC round-trip every three
+    // seconds for the whole time the app is open. Stop while hidden and refresh
+    // once on return, so a backgrounded window is not a busy loop.
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void load();
+    }, 3000);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void load();
+    };
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
       alive = false;
       window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
     };
   }, [session?.id]);
 
@@ -72,7 +83,7 @@ export function AgentsTasks() {
     return (
       <main className="k-main k-main--page k-main--center">
         <section className="k-page">
-          <EmptyState title="لا جلسة مفتوحة" body="اختر جلسة من الشاشة الأولى لعرض مهامها الخلفية ووكلائها وخوادم MCP." />
+          <EmptyState title={t("لا جلسة مفتوحة")} body={t("اختر جلسة من الشاشة الأولى لعرض مهامها الخلفية ووكلائها وخوادم MCP.")} />
         </section>
       </main>
     );
@@ -85,56 +96,57 @@ export function AgentsTasks() {
     <main className="k-main k-main--page">
       <section className="k-page">
         <header className="k-page__head">
-          <h1>المهام والوكلاء و MCP</h1>
+          <h1>{t("المهام والوكلاء و MCP")}</h1>
           <p className="k-note">
-            الجدول يسرد ما يعمل الآن في هذه الجلسة. القوائم الفارغة تُعرض كما هي
-            — لا لوحة تختفي عند غياب البيانات.
+            {t("الجدول يسرد ما يعمل الآن في هذه الجلسة. القوائم الفارغة تُعرض كما هي — لا لوحة تختفي عند غياب البيانات.")}
           </p>
         </header>
 
         {error ? <div className="k-notice k-notice--error" role="alert">{error}</div> : null}
 
-        <h2 className="k-section-title">المهام الخلفية</h2>
+        <h2 className="k-section-title">{t("المهام الخلفية")}</h2>
         {tasks.length === 0 ? (
-          <EmptyState title="لا مهام خلفية" body="عندما يشغّل المحرك أمر Bash في الخلفية أو مراقبًا، يظهر هنا مع زر إيقاف." />
+          <EmptyState title={t("لا مهام خلفية")} body={t("عندما يشغّل المحرك أمر Bash في الخلفية أو مراقبًا، يظهر هنا مع زر إيقاف.")} />
         ) : (
-          <table className="k-table">
-            <thead>
-              <tr>
-                <th>الوصف</th>
-                <th>النوع</th>
-                <th>الحالة</th>
-                <th>بدأت</th>
-                <th />
-              </tr>
-            </thead>
-            <tbody>
-              {tasks.map((t) => (
-                <tr key={t.id}>
-                  <td>{t.subject}</td>
-                  <td><Badge variant="neutral"><Mono>{t.kind}</Mono></Badge></td>
-                  <td><Badge variant={badgeFor(t.status)}>{statusLabel(t.status)}</Badge></td>
-                  <td><Mono>{shortTime(t.createdAt)}</Mono></td>
-                  <td className="k-table__actions">
-                    <Button
-                      variant="danger-ghost"
-                      size="sm"
-                      busy={stopping === t.id}
-                      disabled={stopping != null || isTerminal(t.status)}
-                      onClick={() => void stop(t.id)}
-                    >
-                      إيقاف
-                    </Button>
-                  </td>
+          <div className="k-tablewrap">
+            <table className="k-table">
+              <thead>
+                <tr>
+                  <th>{t("الوصف")}</th>
+                  <th>{t("النوع")}</th>
+                  <th>{t("الحالة")}</th>
+                  <th>{t("بدأت")}</th>
+                  <th />
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {tasks.map((row) => (
+                  <tr key={row.id}>
+                    <td>{row.subject}</td>
+                    <td><Badge variant="neutral"><Mono>{row.kind}</Mono></Badge></td>
+                    <td><Badge variant={badgeFor(row.status)}>{statusLabel(row.status)}</Badge></td>
+                    <td><Mono>{shortTime(row.createdAt)}</Mono></td>
+                    <td className="k-table__actions">
+                      <Button
+                        variant="danger-ghost"
+                        size="sm"
+                        busy={stopping === row.id}
+                        disabled={stopping != null || isTerminal(row.status)}
+                        onClick={() => void stop(row.id)}
+                      >
+                        {t("إيقاف")}
+                      </Button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
 
-        <h2 className="k-section-title">الوكلاء</h2>
+        <h2 className="k-section-title">{t("الوكلاء")}</h2>
         {agents.length === 0 ? (
-          <EmptyState title="لا وكلاء" body="حين يفوّض المحرك مهمة لأجنت فرعي، يظهر هنا مع تقريره عند الانتهاء." />
+          <EmptyState title={t("لا وكلاء")} body={t("حين يفوّض المحرك مهمة لأجنت فرعي، يظهر هنا مع تقريره عند الانتهاء.")} />
         ) : (
           <ul className="k-agents" role="list">
             {agents.map((a) => (
@@ -154,54 +166,56 @@ export function AgentsTasks() {
           </ul>
         )}
 
-        <h2 className="k-section-title">خوادم MCP</h2>
+        <h2 className="k-section-title">{t("خوادم MCP")}</h2>
         {mcpServers.length === 0 ? (
           <EmptyState
-            title="لا خوادم MCP"
-            body="تظهر هنا الخوادم التي حمّلها المحرك عند بدء الجلسة، مع أدواتها وحالتها."
+            title={t("لا خوادم MCP")}
+            body={t("تظهر هنا الخوادم التي حمّلها المحرك عند بدء الجلسة، مع أدواتها وحالتها.")}
           />
         ) : (
-          <table className="k-table">
-            <thead>
-              <tr>
-                <th>الخادم</th>
-                <th>النقل</th>
-                <th>الحالة</th>
-                <th>الأدوات</th>
-                <th>آخر خطأ</th>
-              </tr>
-            </thead>
-            <tbody>
-              {mcpServers.map((server, index) => (
-                <tr key={`${server.name ?? "server"}-${index}`}>
-                  <td><Mono>{server.name ?? "—"}</Mono></td>
-                  <td><Badge variant="neutral"><Mono>{server.transport ?? "—"}</Mono></Badge></td>
-                  <td>
-                    <Badge variant={mcpBadge(server.status)}>
-                      {statusLabel(server.status ?? "disconnected")}
-                    </Badge>
-                  </td>
-                  <td>
-                    {server.tools?.length ? (
-                      <details className="k-thinking">
-                        <summary>{server.tools.length} أداة</summary>
-                        <ul className="k-filelist">
-                          {server.tools.map((tool) => (
-                            <li key={tool.name}><Mono>{tool.name ?? "—"}</Mono></li>
-                          ))}
-                        </ul>
-                      </details>
-                    ) : (
-                      <span className="k-note">—</span>
-                    )}
-                  </td>
-                  <td className="k-path">
-                    {server.last_error ? <Mono>{server.last_error}</Mono> : <span className="k-note">—</span>}
-                  </td>
+          <div className="k-tablewrap">
+            <table className="k-table">
+              <thead>
+                <tr>
+                  <th>{t("الخادم")}</th>
+                  <th>{t("النقل")}</th>
+                  <th>{t("الحالة")}</th>
+                  <th>{t("الأدوات")}</th>
+                  <th>{t("آخر خطأ")}</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {mcpServers.map((server, index) => (
+                  <tr key={`${server.name ?? "server"}-${index}`}>
+                    <td><Mono>{server.name ?? "—"}</Mono></td>
+                    <td><Badge variant="neutral"><Mono>{server.transport ?? "—"}</Mono></Badge></td>
+                    <td>
+                      <Badge variant={mcpBadge(server.status)}>
+                        {statusLabel(server.status ?? "disconnected")}
+                      </Badge>
+                    </td>
+                    <td>
+                      {server.tools?.length ? (
+                        <details className="k-thinking">
+                          <summary>{tf("{n} أداة", { n: server.tools.length })}</summary>
+                          <ul className="k-filelist">
+                            {server.tools.map((tool) => (
+                              <li key={tool.name}><Mono>{tool.name ?? "—"}</Mono></li>
+                            ))}
+                          </ul>
+                        </details>
+                      ) : (
+                        <span className="k-note">—</span>
+                      )}
+                    </td>
+                    <td className="k-path">
+                      {server.last_error ? <Mono>{server.last_error}</Mono> : <span className="k-note">—</span>}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </section>
     </main>
@@ -248,7 +262,7 @@ function fmtCost(micros: number): string {
 
 function shortTime(iso: string): string {
   try {
-    return new Date(iso).toLocaleTimeString("ar", { timeStyle: "short" });
+    return new Date(iso).toLocaleTimeString(currentLang(), { timeStyle: "short" });
   } catch {
     return iso;
   }

@@ -1,0 +1,48 @@
+﻿name: verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# A solo maintainer needs one gate that cannot be skipped by habit, not a
+# matrix of ten. This runs the same four commands `npm run verify` runs
+# locally, so a green local run and a green CI run mean the same thing.
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: i18n coverage
+        run: npm run i18n
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      # The host links against Tauri, which needs the WebKitGTK development
+      # headers on Linux. Installing them is cheaper than a container image and
+      # keeps the check on the runner the project actually develops on.
+      - name: Tauri system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+
+      - name: Engine tests
+        run: cargo test --manifest-path engine/Cargo.toml
+
+      - name: Host tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib

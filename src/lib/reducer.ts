@@ -140,7 +140,7 @@ export function reduce(state: SessionState, action: Action): SessionState {
         cwd: line.cwd ?? state.cwd,
         model: line.model ?? state.model,
         effort: line.effort ?? state.effort,
-        permissionMode: line.permissionMode ?? state.permissionMode,
+        permissionMode: line.permissionMode ?? line.permission_mode ?? state.permissionMode,
         init: line,
       };
     }    case "assistant": {
@@ -408,6 +408,20 @@ export function reduce(state: SessionState, action: Action): SessionState {
             ...state.entries,
             { kind: "notice", id: nextId("n"), level, text: String(line.message ?? ""), at: stamp() },
           ],
+        };
+      }
+      if (line.subtype === "interrupted") {
+        return {
+          ...state,
+          status: "interrupted",
+        };
+      }
+      if (line.subtype === "engine_exited" || line.subtype === "worker_shutting_down") {
+        return {
+          ...state,
+          status: state.status === "running" ? "interrupted" : state.status,
+          live: {},
+          liveThinking: {},
         };
       }
       return state;

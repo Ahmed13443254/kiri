@@ -150,6 +150,87 @@ fn shell_command(shell: &str, command: &str) -> tokio::process::Command {
     }
 }
 
+/// Is this variable name one a child process must never see?
+///
+/// The engine injects the provider key as `KIRI_PROVIDER_KEY` and the host also
+/// sets `ANTHROPIC_API_KEY`. A Bash tool call runs with the user's full
+/// privileges, so anything credential-shaped in its environment is one
+/// `printenv` or `env` away from the transcript — and the transcript is what
+/// gets sent back to the model on the next turn.
+fn is_secret_env(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    const NEEDLES: &[&str] = &[
+        "KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "APIKEY", "AUTH",
+        "PRIVATE", "SESSION_COOKIE", "BEARER",
+    ];
+    if NEEDLES.iter().any(|needle| upper.contains(needle)) {
+        return true;
+    }
+    // Vendor and product markers, independent of the variable's shape.
+    upper.starts_with("ANTHROPIC")
+        || upper.starts_with("OPENAI")
+        || upper.starts_with("KIRI_PROVIDER")
+        || upper.starts_with("KIRI_MODEL")
+}
+
+/// Variables a shell genuinely needs to work: paths, locale, terminal, Windows
+/// system roots, and the few toolchain switches that are not secrets.
+fn is_allowed_env(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    const EXACT: &[&str] = &[
+        "PATH", "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "SHELL", "TERM",
+        "LANG", "LC_ALL", "TZ", "TMPDIR", "TEMP", "TMP", "PWD", "OLDPWD", "USER",
+        "USERNAME", "LOGNAME", "SHLVL", "COLORTERM", "NO_COLOR", "CI",
+        "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "PROGRAMFILES",
+        "PROGRAMFILES(X86)", "PROGRAMDATA", "PROGRAMW6432", "APPDATA",
+        "LOCALAPPDATA", "COMMONPROGRAMFILES", "SYSTEMDRIVE", "ALLUSERSPROFILE",
+        "PUBLIC", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+        "OS", "COMPUTERNAME", "PROCESSOR_IDENTIFIER",
+        // Toolchain roots: needed to find a compiler, and not secrets.
+        "CARGO_HOME", "RUSTUP_HOME", "JAVA_HOME", "GOROOT", "GOPATH",
+        "NODE_PATH", "NVM_BIN", "NVM_DIR", "PNPM_HOME",
+    ];
+    if EXACT.contains(&upper.as_str()) {
+        return true;
+    }
+    // Windows and POSIX path-like prefixes that carry no credential.
+    upper.starts_with("LC_")
+        || upper.starts_with("XDG_")
+        || upper.starts_with("TERM")
+}
+
+/// Compute the child environment as an explicit allowlist.
+///
+/// Pure over its input so the policy is testable without mutating the test
+/// process's own environment (which would race other tests).
+///
+/// `env_clear` at the call site is the part that matters. Filtering an
+/// inherited environment leaves the door open every time a new credential
+/// variable is invented; an allowlist fails closed.
+fn safe_env_from<I>(vars: I) -> Vec<(String, String)>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    let mut out: Vec<(String, String)> = vars
+        .into_iter()
+        .filter(|(name, _)| !is_secret_env(name) && is_allowed_env(name))
+        .collect();
+    // Mark the child as running under kiri so a hook or script can branch on it.
+    out.push(("KIRI".to_string(), "1".to_string()));
+    out
+}
+
+/// Apply the allowlist to a command, clearing whatever it inherited first.
+///
+/// Public so hooks (which are user shell scripts too) reuse the same policy
+/// rather than each spawning site re-deciding what a credential looks like.
+pub(crate) fn apply_safe_env(cmd: &mut tokio::process::Command) {
+    cmd.env_clear();
+    for (name, value) in safe_env_from(std::env::vars()) {
+        cmd.env(name, value);
+    }
+}
+
 /// Resolve when the session (or this subagent's task) is cancelled, so a
 /// foreground command can be killed promptly instead of running to timeout.
 async fn wait_for_cancel(rt: &Arc<Runtime>) {
@@ -184,7 +265,7 @@ pub async fn bash(rt: &Arc<Runtime>, input: &Value) -> ToolResult {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    cmd.env("KIRI", "1");
+    apply_safe_env(&mut cmd);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -273,8 +354,8 @@ async fn background_start(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .env("KIRI", "1");
+        .kill_on_drop(true);
+    apply_safe_env(&mut cmd);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -465,6 +546,75 @@ mod tests {
         } else {
             format!("echo {marker}")
         }
+    }
+
+    /// The engine's own credential must not be reachable from a Bash child.
+    ///
+    /// The highest-severity finding in the audit was that `Bash` children
+    /// inherited `ANTHROPIC_API_KEY`, so an allowed `printenv` could paste the
+    /// provider key into the transcript — and from there into the next model
+    /// request. This pins the allowlist policy directly.
+    #[test]
+    fn bash_child_environment_excludes_credentials() {
+        const MARKER: &str = "KIRI_TEST_SECRET_MARKER_9f3a";
+        let vars = vec![
+            ("PATH".to_string(), "/usr/bin".to_string()),
+            ("HOME".to_string(), "/home/u".to_string()),
+            ("ANTHROPIC_API_KEY".to_string(), MARKER.to_string()),
+            ("KIRI_PROVIDER_KEY".to_string(), MARKER.to_string()),
+            ("OPENAI_API_KEY".to_string(), MARKER.to_string()),
+            ("SOME_RANDOM_TOKEN".to_string(), MARKER.to_string()),
+            ("DB_PASSWORD".to_string(), MARKER.to_string()),
+            ("GITHUB_SECRET".to_string(), MARKER.to_string()),
+            ("AWS_CREDENTIALS".to_string(), MARKER.to_string()),
+        ];
+        let env = safe_env_from(vars);
+
+        for (name, value) in &env {
+            assert!(
+                value != MARKER,
+                "{name} leaked the credential marker into a Bash child"
+            );
+        }
+        let names: Vec<&str> = env.iter().map(|(n, _)| n.as_str()).collect();
+        for forbidden in [
+            "ANTHROPIC_API_KEY",
+            "KIRI_PROVIDER_KEY",
+            "OPENAI_API_KEY",
+            "SOME_RANDOM_TOKEN",
+            "DB_PASSWORD",
+            "GITHUB_SECRET",
+            "AWS_CREDENTIALS",
+        ] {
+            assert!(
+                !names.contains(&forbidden),
+                "{forbidden} must not be set on a Bash child"
+            );
+        }
+        // The allowlist must not be so aggressive that the shell loses PATH.
+        assert!(names.contains(&"PATH"), "PATH must survive the allowlist");
+        assert!(names.contains(&"HOME"), "HOME must survive the allowlist");
+        assert!(names.contains(&"KIRI"), "the KIRI marker must be set");
+    }
+
+    /// A plain non-secret variable is still filtered: the child gets a known
+    /// set, not the parent's whole world.
+    #[test]
+    fn bash_child_environment_is_an_allowlist() {
+        let vars = vec![
+            ("PATH".to_string(), "/usr/bin".to_string()),
+            ("TOTALLY_BENIGN_VAR".to_string(), "x".to_string()),
+            ("CARGO_HOME".to_string(), "/cargo".to_string()),
+        ];
+        let names: Vec<String> = safe_env_from(vars).into_iter().map(|(n, _)| n).collect();
+        assert!(
+            !names.iter().any(|n| n == "TOTALLY_BENIGN_VAR"),
+            "unknown variables must not be inherited by default"
+        );
+        assert!(
+            names.iter().any(|n| n == "CARGO_HOME"),
+            "toolchain roots must pass so the shell can find compilers"
+        );
     }
 
     /// The GUI's interrupt must kill the foreground child promptly instead of

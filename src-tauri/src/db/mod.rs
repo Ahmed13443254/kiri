@@ -11,6 +11,7 @@ pub mod checkpoints;
 pub mod decisions;
 pub mod migrate;
 pub mod projects;
+pub mod providers;
 pub mod scope;
 pub mod history;
 pub mod search;

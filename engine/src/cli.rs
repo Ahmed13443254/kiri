@@ -32,6 +32,16 @@ pub struct Cli {
     #[arg(long = "effort")]
     pub effort: Option<String>,
 
+    /// Wire protocol of the configured base URL: anthropic | openai
+    #[arg(long = "provider-kind")]
+    pub provider_kind: Option<String>,
+
+    /// Probe the configured provider and print one JSON line, then exit.
+    /// Reads the key from KIRI_PROVIDER_KEY / ANTHROPIC_API_KEY and the
+    /// endpoint from KIRI_BASE_URL; writes nothing.
+    #[arg(long = "probe", default_value_t = false)]
+    pub probe: bool,
+
     /// Permission mode: default | dontAsk | acceptEdits | bypassPermissions | plan | auto
     #[arg(long = "permission-mode")]
     pub permission_mode: Option<String>,

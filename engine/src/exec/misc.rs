@@ -476,7 +476,7 @@ pub async fn run(rt: &Arc<Runtime>, name: &str, input: &Value) -> ToolResult {
 
 pub async fn dispatch(rt: &Arc<Runtime>, name: &str, input: &Value) -> ToolResult {
     match name {
-        "Read" | "Write" | "Edit" | "Glob" => crate::exec::readtools::run(rt, name, input).await,
+        "Read" | "Write" | "Edit" | "MultiEdit" | "Glob" => crate::exec::readtools::run(rt, name, input).await,
         "Grep" | "Bash" | "BashOutput" | "TaskStop" => crate::exec::shell::run(rt, name, input).await,
         other => run(rt, other, input).await,
     }

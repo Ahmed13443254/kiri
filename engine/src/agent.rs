@@ -321,10 +321,16 @@ async fn handle_line(rt: &Arc<Runtime>, line: &str) {
             }));
         }
         Ok(Incoming::Control(req)) => {
-            // Control is answered inline and runs while a turn streams: a
-            // permission reply, an interrupt or a model switch must not wait
-            // for the model to finish talking.
-            handle_control(rt, req).await;
+            // Fast state-mutating controls run inline to preserve ordering with
+            // subsequent user prompts; slow I/O controls (reinitialize, MCP,
+            // compact, reload) run in a spawned task so they never block stdin.
+            match req.request.subtype.as_str() {
+                "interrupt" | "setPermissionMode" => handle_control(rt, req).await,
+                _ => {
+                    let rt = rt.clone();
+                    tokio::spawn(async move { handle_control(&rt, req).await });
+                }
+            }
         }
         Ok(Incoming::ControlResponse(resp)) => {
             let inner = resp.response;
@@ -511,7 +517,14 @@ async fn one_model_step(rt: &Arc<Runtime>) -> Result<Option<Value>> {
         Ok(())
     };
 
-    let c = rt.api_client().stream(&request, &mut on_delta).await?;
+    let api = rt.api_client();
+    let c = tokio::select! {
+        r = api.stream(&request, &mut on_delta) => r?,
+        _ = crate::runtime::wait_while_running(rt) => {
+            api.cancel();
+            return Err(anyhow::anyhow!("interrupted: stream cancelled by the GUI"));
+        }
+    };
 
     rt.add_usage(&c.model, &c.usage);
     rt.last_input_tokens.store(
@@ -692,6 +705,28 @@ pub fn build_tools(rt: &Arc<Runtime>) -> Vec<Value> {
         }
     }
 
+    for ctool in crate::custom_tools::load_all(&rt.cwd()) {
+        let full = format!("custom__{}", ctool.name);
+        if !seen.insert(full.clone()) {
+            continue;
+        }
+        let allowed_ok = allowed
+            .as_ref()
+            .map(|a| a.iter().any(|x| x == &full))
+            .unwrap_or(true);
+        let denied_ok = !denied
+            .as_ref()
+            .map(|d| d.iter().any(|x| x == &full))
+            .unwrap_or(false);
+        if allowed_ok && denied_ok {
+            out.push(json!({
+                "name": full,
+                "description": ctool.description,
+                "input_schema": ctool.input_schema,
+            }));
+        }
+    }
+
     if let Ok(loaded) = rt.loaded_deferred.lock() {
         for name in loaded.iter() {
             if let Ok(d) = rt.deferred_tools.lock() {
@@ -753,6 +788,9 @@ async fn run_tool_calls(rt: &Arc<Runtime>, calls: &[Value]) -> Vec<Value> {
     let mut batch: Vec<(usize, Value)> = Vec::new();
 
     for (i, call) in calls.iter().enumerate() {
+        if rt.is_cancelled() {
+            break;
+        }
         let name = call.get("name").and_then(Value::as_str).unwrap_or("");
         if name_is_read_only(name) {
             batch.push((i, call.clone()));
@@ -1191,7 +1229,17 @@ async fn handle_control(rt: &Arc<Runtime>, req: crate::protocol::ControlRequest)
     let body = req.request;
 
     let reply = match body.subtype.as_str() {
-        "initialize" => Ok(json!({
+        "initialize" => {
+            if let Some(raw_mode) = body
+                .permission_mode
+                .as_deref()
+                .or(body.permission_mode_camel.as_deref())
+            {
+                if let Ok(m) = Mode::parse(raw_mode) {
+                    rt.set_mode(m);
+                }
+            }
+            Ok(json!({
             "session_id": rt.session_id(),
             "cwd": rt.cwd().to_string_lossy(),
             "model": effective_model(rt),
@@ -1229,7 +1277,8 @@ async fn handle_control(rt: &Arc<Runtime>, req: crate::protocol::ControlRequest)
                 "output_format": rt.cfg.output_format,
                 "persist": rt.cfg.persist,
             },
-        })),
+        }))
+        },
         "interrupt" => {
             rt.cancel();
             rt.api_client().cancel();
@@ -1298,7 +1347,7 @@ async fn handle_control(rt: &Arc<Runtime>, req: crate::protocol::ControlRequest)
             Err(e) => Err(e),
         },
         "listTasks" => Ok(json!({"tasks": rt.tasks_json()})),
-        "stopTask" => match body.path.clone() {
+        "stopTask" => match body.task_id.clone().or_else(|| body.path.clone()) {
             Some(tid) => Ok(json!({"stopped": rt.stop_task(&tid)})),
             None => Err("stopTask: task id is required".into()),
         },
@@ -1306,8 +1355,10 @@ async fn handle_control(rt: &Arc<Runtime>, req: crate::protocol::ControlRequest)
         "setSettings" => Err("control_request:setSettings is not supported; edit the settings file and call reinitialize".into()),
         "forkSession" => fork_session(rt),
         "compact" => {
-            rt.compact_requested.store(true, Ordering::SeqCst);
-            Ok(json!({"compaction": "requested"}))
+            match crate::compact::compact_if_needed(rt, true).await {
+                Ok(compacted) => Ok(json!({"compaction": if compacted { "done" } else { "skipped" }, "compacted": compacted})),
+                Err(e) => Err(format!("compact failed: {e}")),
+            }
         }
         other => Err(format!("unknown control_request subtype: {other}")),
     };
@@ -1332,7 +1383,11 @@ async fn reinitialize(rt: &Arc<Runtime>) -> Value {
     rt.set_skills(skills::load_all(&rt.cfg, &fresh));
     rt.set_rules(fresh.rules());
 
-    let mut api = crate::api::Client::new(&fresh.base_url(), &fresh.api_key());
+    let mut api = crate::api::Client::new_with_kind(
+        fresh.provider_kind(),
+        &fresh.base_url(),
+        &fresh.api_key(),
+    );
     api.set_events(rt.tx.clone());
     rt.set_api(api);
 

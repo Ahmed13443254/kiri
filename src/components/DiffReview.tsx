@@ -11,39 +11,41 @@ import { Badge, Button, EmptyState, Mono } from "./primitives";
 import { DiffView } from "./DiffView";
 import { useFocusTrap } from "../lib/focus";
 import { useStore } from "../lib/store";
+import { useI18n } from "../lib/useI18n";
 
 type PendingRestore =
   | { kind: "turn"; turnId: number; files: number }
   | { kind: "file"; checkpointId: string; path: string };
 
 function RestoreDialog(props: { pending: PendingRestore; onCancel: () => void; onConfirm: () => void }) {
+  const { t, tf } = useI18n();
   const dialog = useRef<HTMLDivElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
-  useFocusTrap(dialog);
+  useFocusTrap(dialog, true, props.onCancel);
 
   useEffect(() => {
     cancelRef.current?.focus();
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") props.onCancel();
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [props.onCancel]);
+  }, []);
 
   return (
     <div className="k-scrim">
       <div ref={dialog} className="k-dialog" role="alertdialog" aria-modal="true" aria-labelledby="restore-title">
-        <h2 id="restore-title">تأكيد الاسترجاع</h2>
+        <h2 id="restore-title">{t("تأكيد الاسترجاع")}</h2>
         <p>
           {props.pending.kind === "turn"
-            ? `سيُعاد ${props.pending.files} ملف إلى ما قبل الدور ${props.pending.turnId}. أي تعديلات لاحقة على هذه الملفات ستُفقد.`
-            : `سيُعاد الملف ${props.pending.path} إلى ما قبل التعديل. أي تعديلات لاحقة عليه ستُفقد.`}
+            ? tf("سيُعاد {n} ملف إلى ما قبل الدور {turn}. أي تعديلات لاحقة على هذه الملفات ستُفقد.", {
+                n: props.pending.files,
+                turn: props.pending.turnId,
+              })
+            : tf("سيُعاد الملف {path} إلى ما قبل التعديل. أي تعديلات لاحقة عليه ستُفقد.", {
+                path: props.pending.path,
+              })}
         </p>
         <div className="k-dialog__actions">
           <button ref={cancelRef} type="button" className="k-btn k-btn--secondary k-btn--md" onClick={props.onCancel}>
-            إلغاء
+            {t("إلغاء")}
           </button>
-          <Button variant="danger" onClick={props.onConfirm}>تأكيد الاسترجاع</Button>
+          <Button variant="danger" onClick={props.onConfirm}>{t("تأكيد الاسترجاع")}</Button>
         </div>
       </div>
     </div>
@@ -51,6 +53,7 @@ function RestoreDialog(props: { pending: PendingRestore; onCancel: () => void; o
 }
 
 export function DiffReview() {
+  const { t, tf } = useI18n();
   const project = useStore((s) => s.activeProject);
   const session = useStore((s) => s.activeSession);
   const [rows, setRows] = useState<CheckpointRow[]>([]);
@@ -65,7 +68,7 @@ export function DiffReview() {
     setBusyFile(checkpointId);
     try {
       const r = await api.restoreCheckpointFile(project.id, session.id, checkpointId);
-      setReport(r.deleted ? `حُذف ${r.path}` : `أُعيد ${r.path}`);
+      setReport(r.deleted ? tf("حُذف {path}", { path: r.path }) : tf("أُعيد {path}", { path: r.path }));
       setError(undefined);
     } catch (e) {
       setError(String(e));
@@ -103,8 +106,10 @@ export function DiffReview() {
     try {
       const r = await api.restoreCheckpoint(project.id, session.id, turnId);
       setReport(
-        `أُعيد ${r.written.length} ملف` +
-          (r.deleted.length ? ` · حُذف ${r.deleted.length} ملف أُنشئ بعد الدور` : ""),
+        tf("أُعيد {n} ملف", { n: r.written.length }) +
+          (r.deleted.length
+            ? tf(" · حُذف {n} ملف أُنشئ بعد الدور", { n: r.deleted.length })
+            : ""),
       );
       setError(undefined);
     } catch (e) {
@@ -121,10 +126,11 @@ export function DiffReview() {
     <main className="k-main k-main--page">
       <section className="k-page">
         <header className="k-page__head">
-          <h1>الفروقات والاستعادة</h1>
+          <h1>{t("الفروقات والاستعادة")}</h1>
           <p className="k-note">
-            نقطة استرجاع لكل دور عدّل ملفًا. المحتوى مخزّن بالبصمة (<Mono>SHA-256</Mono>)،
-            فالملف المتطابق لا يُنسخ مرتين.
+            {t("نقطة استرجاع لكل دور عدّل ملفًا. المحتوى مخزّن بالبصمة (")}
+            <Mono>SHA-256</Mono>
+            {t(")، فالملف المتطابق لا يُنسخ مرتين.")}
           </p>
         </header>
 
@@ -133,45 +139,47 @@ export function DiffReview() {
 
         {!session ? (
           <EmptyState
-            title="لا جلسة مفتوحة"
-            body="اختر جلسة من الشاشة الأولى، ثم عُد هنا لمراجعة ما عدّله المحرك على القرص."
+            title={t("لا جلسة مفتوحة")}
+            body={t("اختر جلسة من الشاشة الأولى، ثم عُد هنا لمراجعة ما عدّله المحرك على القرص.")}
           />
         ) : rows.length === 0 ? (
           <EmptyState
-            title="لا تعديلات بعد"
-            body="كل كتابة أو تعديل يقوم به المحرك يسجّل نسخة ما قبل التعديل هنا."
+            title={t("لا تعديلات بعد")}
+            body={t("كل كتابة أو تعديل يقوم به المحرك يسجّل نسخة ما قبل التعديل هنا.")}
           />
         ) : (
           <div className="k-turns">
-            {turns.map((t) => (
-              <section key={t} className="k-turngroup">
+            {turns.map((turn) => (
+              <section key={turn} className="k-turngroup">
                 <header className="k-turngroup__head">
-                  <h2>الدور {t || "—"}</h2>
-                  <Badge variant="info">{rows.filter((r) => (r.turnId ?? 0) === t).length} ملف</Badge>
+                  <h2>{tf("الدور {n}", { n: turn || "—" })}</h2>
+                  <Badge variant="info">
+                    {tf("{n} ملف", { n: rows.filter((r) => (r.turnId ?? 0) === turn).length })}
+                  </Badge>
                   <Button
                     variant="secondary"
                     size="sm"
-                    busy={busy === t}
-                    disabled={busy === t || t === 0}
+                    busy={busy === turn}
+                    disabled={busy === turn || turn === 0}
                     onClick={() =>
                       setPending({
                         kind: "turn",
-                        turnId: t,
-                        files: rows.filter((r) => (r.turnId ?? 0) === t).length,
+                        turnId: turn,
+                        files: rows.filter((r) => (r.turnId ?? 0) === turn).length,
                       })
                     }
                   >
-                    استرجاع ما قبل الدور
+                    {t("استرجاع ما قبل الدور")}
                   </Button>
                 </header>
                 <ul className="k-filelist" role="list">
                   {rows
-                    .filter((r) => (r.turnId ?? 0) === t)
+                    .filter((r) => (r.turnId ?? 0) === turn)
                     .map((r) => (
                       <li key={r.id}>
                         <Mono>{r.path}</Mono>
                         <Badge variant={r.existedPre ? "neutral" : "success"}>
-                          {r.existedPre ? "معدّل" : "أُنشئ"}
+                          {r.existedPre ? t("معدّل") : t("أُنشئ")}
                         </Badge>
                         <span className="k-meta k-mono">{r.blobSha?.slice(0, 12) ?? "—"}</span>
                         {project && session ? (
@@ -184,7 +192,7 @@ export function DiffReview() {
                               disabled={busyFile != null}
                               onClick={() => setPending({ kind: "file", checkpointId: r.id, path: r.path })}
                             >
-                              استرجاع الملف
+                              {t("استرجاع الملف")}
                             </Button>
                           </>
                         ) : null}
@@ -214,6 +222,7 @@ export function DiffReview() {
 }
 
 function CheckpointDiff(props: { projectId: string; sessionId: string; checkpointId: string }) {
+  const { t, tf } = useI18n();
   const [diff, setDiff] = useState<{ path?: string; oldText?: string | null; newText?: string | null }>();
   const [error, setError] = useState<string>();
 
@@ -233,14 +242,14 @@ function CheckpointDiff(props: { projectId: string; sessionId: string; checkpoin
         if (event.currentTarget.open && !diff) void load();
       }}
     >
-      <summary>عرض الفرق</summary>
+      <summary>{t("عرض الفرق")}</summary>
       {error ? <p className="k-note">{error}</p> : null}
       {diff ? (
         <div dir="rtl">
           <DiffView
             oldText={diff.oldText ?? ""}
             newText={diff.newText ?? ""}
-            label={`فرق ${diff.path ?? ""}`}
+            label={tf("فرق {path}", { path: diff.path ?? "" })}
           />
         </div>
       ) : null}

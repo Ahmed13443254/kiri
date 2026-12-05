@@ -1,6 +1,8 @@
 // Line diff for the transcript and S08. The old/new bodies are the engine's
 // checkpoint data; the rows here are presentation only (no apply logic).
 
+import { useI18n } from "../lib/useI18n";
+
 export type DiffRow = {
   kind: "same" | "add" | "del" | "gap";
   oldLine?: number;
@@ -123,6 +125,7 @@ export function DiffView(props: {
   label?: string;
   dialog?: boolean;
 }) {
+  const { tf, t } = useI18n();
   const { rows, tooLarge, oldCount, newCount, added, deleted } = computeDiff(
     props.oldText,
     props.newText,
@@ -131,22 +134,25 @@ export function DiffView(props: {
   return (
     <div className="k-diffblock">
       <p className="k-meta" dir="rtl">
-        <span>{`${added} سطر مضاف`}</span>
+        <span>{tf("{n} سطر مضاف", { n: added })}</span>
         <span>·</span>
-        <span>{`${deleted} سطر محذوف`}</span>
+        <span>{tf("{n} سطر محذوف", { n: deleted })}</span>
       </p>
       {tooLarge ? (
         <p className="k-note">
-          {`الملف أكبر من عرض فرق سطري (${oldCount} → ${newCount} سطر). استخدم استرجاع الملف لإعادته.`}
+          {tf("الملف أكبر من عرض فرق سطري ({before} → {after} سطر). استخدم استرجاع الملف لإعادته.", {
+            before: oldCount,
+            after: newCount,
+          })}
         </p>
       ) : added === 0 && deleted === 0 ? (
-        <p className="k-note">لا فروقات نصية.</p>
+        <p className="k-note">{t("لا فروقات نصية.")}</p>
       ) : (
         <div
           className={props.dialog ? "k-diffview k-diffview--dialog" : "k-diffview"}
           dir="ltr"
           role="group"
-          aria-label={props.label ?? "الفروقات"}
+          aria-label={props.label ?? t("الفروقات")}
         >
           {rows.map((row, index) => (
             <div key={index} className={`k-diffview__row k-diffview__row--${row.kind}`}>

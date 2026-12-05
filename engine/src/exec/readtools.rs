@@ -195,8 +195,6 @@ pub async fn edit(rt: &Arc<Runtime>, input: &Value) -> ToolResult {
         Ok(c) => c,
         Err(e) => return ToolResult::err(format!("Edit: {}: {e}", p.display())),
     };
-    // Record the body before the edit lands; only when the edit will change it.
-    register_checkpoint(rt, &p, Some(&cur), true);
     if old.is_empty() {
         return ToolResult::err("Edit: old_string is empty");
     }
@@ -213,6 +211,8 @@ pub async fn edit(rt: &Arc<Runtime>, input: &Value) -> ToolResult {
             p.display()
         ));
     }
+    // Record the body before the edit lands; only when the edit is valid and will change it.
+    register_checkpoint(rt, &p, Some(&cur), true);
     let bytes = if replace_all {
         cur.as_bytes().len() - old.len() * count + new.len() * count
     } else {
@@ -323,11 +323,75 @@ fn register_checkpoint(rt: &Arc<Runtime>, p: &Path, body: Option<&str>, existed:
     }));
 }
 
+pub async fn multi_edit(rt: &Arc<Runtime>, input: &Value) -> ToolResult {
+    let Some(path) = arg_str(input, "file_path") else {
+        return ToolResult::err("MultiEdit: file_path is required");
+    };
+    let Some(edits) = input.get("edits").and_then(Value::as_array) else {
+        return ToolResult::err("MultiEdit: edits array is required");
+    };
+    if edits.is_empty() {
+        return ToolResult::err("MultiEdit: edits array cannot be empty");
+    }
+    let p = match resolve_path(&rt.cwd(), &path) {
+        Ok(p) => p,
+        Err(e) => return ToolResult::err(e.to_string()),
+    };
+    let original = match std::fs::read_to_string(&p) {
+        Ok(c) => c,
+        Err(e) => return ToolResult::err(format!("MultiEdit: {}: {e}", p.display())),
+    };
+
+    let mut working = original.clone();
+    for (idx, item) in edits.iter().enumerate() {
+        let Some(old) = item.get("old_string").and_then(Value::as_str) else {
+            return ToolResult::err(format!("MultiEdit: edit[{idx}] missing old_string"));
+        };
+        let Some(new) = item.get("new_string").and_then(Value::as_str) else {
+            return ToolResult::err(format!("MultiEdit: edit[{idx}] missing new_string"));
+        };
+        let replace_all = item.get("replace_all").and_then(Value::as_bool).unwrap_or(false);
+        if old.is_empty() {
+            return ToolResult::err(format!("MultiEdit: edit[{idx}] old_string is empty"));
+        }
+        let count = working.matches(old).count();
+        if count == 0 {
+            return ToolResult::err(format!(
+                "MultiEdit: edit[{idx}] old_string not found in {}.",
+                p.display()
+            ));
+        }
+        if count > 1 && !replace_all {
+            return ToolResult::err(format!(
+                "MultiEdit: edit[{idx}] old_string appears {count} times in {}.",
+                p.display()
+            ));
+        }
+        working = if replace_all {
+            working.replace(old, new)
+        } else {
+            working.replacen(old, new, 1)
+        };
+    }
+
+    register_checkpoint(rt, &p, Some(&original), true);
+    if let Err(e) = std::fs::write(&p, &working) {
+        return ToolResult::err(format!("MultiEdit: {e}"));
+    }
+    ToolResult::text(format!(
+        "Applied {} edits to {} ({} bytes)",
+        edits.len(),
+        p.display(),
+        working.len()
+    ))
+}
+
 pub async fn run(rt: &Arc<Runtime>, name: &str, input: &Value) -> ToolResult {
     match name {
         "Read" => read(rt, input).await,
         "Write" => write(rt, input).await,
         "Edit" => edit(rt, input).await,
+        "MultiEdit" => multi_edit(rt, input).await,
         "Glob" => glob(rt, input).await,
         other => ToolResult::err(format!("unknown_tool: {other}")),
     }

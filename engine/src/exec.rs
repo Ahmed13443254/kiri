@@ -32,6 +32,7 @@ pub fn skip_dir(name: &str) -> bool {
 pub async fn execute(rt: &Arc<Runtime>, name: &str, input: &Value) -> ToolResult {
     match name {
         other if other.starts_with("mcp__") => crate::mcp::call_tool(rt, other, input).await,
+        other if other.starts_with("custom__") => crate::custom_tools::call_tool(rt, other, input).await,
         other => Box::pin(misc::dispatch(rt, other, input)).await,
     }
 }

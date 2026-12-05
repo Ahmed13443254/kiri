@@ -1,12 +1,10 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "kiri default window capabilities",
+  "description": "kiri default window capabilities. Only the dialog plugin is granted: every other file and shell operation goes through a command in this crate that scopes the path itself, so a renderer compromise cannot reach the filesystem directly.",
   "windows": ["main"],
   "permissions": [
     "core:default",
-    "dialog:default",
-    "fs:default",
-    "opener:default"
+    "dialog:default"
   ]
 }

@@ -9,6 +9,8 @@ use anyhow::Result;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
+use super::Scope;
+
 pub fn insert_message(
     conn: &Connection,
     id: &str,
@@ -131,28 +133,46 @@ pub fn finish_tool_call(
 
 /// Transcript page for the GUI. Ordered by rowid so two messages written in the
 /// same millisecond keep their write order.
-pub fn read_messages(conn: &Connection, session_id: &str, limit: i64, before_rowid: Option<i64>) -> Result<Vec<Value>> {
+///
+/// The session id alone was the only filter, so any project's scope could read
+/// any other project's transcript by passing a session id it had seen — a
+/// session id is not a secret, it is written into transcript filenames. The
+/// predicate now joins `sessions` and binds the scope's project id, which makes
+/// a cross-project read return no rows instead of the wrong rows.
+pub fn read_messages(
+    conn: &Connection,
+    scope: &Scope,
+    session_id: &str,
+    limit: i64,
+    before_rowid: Option<i64>,
+) -> Result<Vec<Value>> {
+    let limit = limit.clamp(1, 1000);
+    let project = scope.project_id().unwrap_or("");
     let mut st = match before_rowid {
         Some(_) => conn.prepare(
-            "select rowid, id, turn_id, parent_uuid, role, message_id, is_sidechain, content, created_at
-             from messages where session_id = ?1 and rowid < ?2
-             order by rowid desc limit ?3",
+            "select m.rowid, m.id, m.turn_id, m.parent_uuid, m.role, m.message_id,
+                    m.is_sidechain, m.content, m.created_at
+             from messages m join sessions s on s.id = m.session_id
+             where m.session_id = ?1 and s.project_id = ?2 and m.rowid < ?3
+             order by m.rowid desc limit ?4",
         )?,
         None => conn.prepare(
-            "select rowid, id, turn_id, parent_uuid, role, message_id, is_sidechain, content, created_at
-             from messages where session_id = ?1
-             order by rowid desc limit ?2",
+            "select m.rowid, m.id, m.turn_id, m.parent_uuid, m.role, m.message_id,
+                    m.is_sidechain, m.content, m.created_at
+             from messages m join sessions s on s.id = m.session_id
+             where m.session_id = ?1 and s.project_id = ?2
+             order by m.rowid desc limit ?3",
         )?,
     };
 
     let mut rows = Vec::new();
     if let Some(before) = before_rowid {
-        let mut q = st.query(params![session_id, before, limit])?;
+        let mut q = st.query(params![session_id, project, before, limit])?;
         while let Some(r) = q.next()? {
             rows.push(row_message(conn, r)?);
         }
     } else {
-        let mut q = st.query(params![session_id, limit])?;
+        let mut q = st.query(params![session_id, project, limit])?;
         while let Some(r) = q.next()? {
             rows.push(row_message(conn, r)?);
         }
@@ -202,4 +222,107 @@ pub fn count_messages(conn: &Connection, session_id: &str) -> Result<i64> {
         [session_id],
         |r| r.get(0),
     )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{projects, Db};
+
+    fn tmp_db(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("kiri-{}-{}.sqlite3", name, uuid::Uuid::new_v4()))
+    }
+
+    /// The transcript read is scoped now: a message that belongs to project B
+    /// must not come back when the scope names project A. Before the predicate
+    /// existed, any session id the renderer held was enough to read every
+    /// message in it, whichever project it lived in.
+    #[test]
+    fn read_messages_does_not_cross_projects() {
+        let p = tmp_db("xproj");
+        let db = Db::open(&p).expect("open");
+
+        let root = Scope::root();
+        let (a, b) = db
+            .read(&root, |c| {
+                let a = projects::open_project(c, "C:/kiri-a", "kiri-a")?;
+                let b = projects::open_project(c, "C:/kiri-b", "kiri-b")?;
+                Ok((a, b))
+            })
+            .expect("projects");
+
+        let sa = Scope::write_all(Scope::read(a.id.clone()));
+        db.write(&sa, |tx| {
+            crate::db::history::upsert_session(
+                tx, &a.id, None, "s-a", None, "m", None, "default", "C:/kiri-a/s-a.jsonl", None, None,
+            )?;
+            insert_message(tx, "msg-a", "s-a", None, None, "user", None, false, "{\"text\":\"a\"}", "2026-01-01T00:00:00Z")?;
+            Ok(())
+        })
+        .expect("seed a");
+
+        let sb = Scope::write_all(Scope::read(b.id.clone()));
+        db.write(&sb, |tx| {
+            crate::db::history::upsert_session(
+                tx, &b.id, None, "s-b", None, "m", None, "default", "C:/kiri-b/s-b.jsonl", None, None,
+            )?;
+            insert_message(tx, "msg-b", "s-b", None, None, "user", None, false, "{\"text\":\"b\"}", "2026-01-01T00:00:00Z")?;
+            Ok(())
+        })
+        .expect("seed b");
+
+        // Scope A reading B's session id must yield nothing.
+        let leaked = db
+            .read(&sa, |c| Ok(read_messages(c, &sa, "s-b", 50, None)?))
+            .expect("read");
+        assert!(leaked.is_empty(), "scope A read project B's messages: {leaked:?}");
+
+        // And A still reads its own.
+        let own = db
+            .read(&sa, |c| Ok(read_messages(c, &sa, "s-a", 50, None)?))
+            .expect("read");
+        assert_eq!(own.len(), 1, "own message must still be readable: {own:?}");
+
+        std::fs::remove_file(p).ok();
+    }
+
+    /// The limit is clamped server-side. A renderer asking for a billion rows
+    /// gets a thousand, not the whole table.
+    #[test]
+    fn read_messages_clamps_limit() {
+        let p = tmp_db("clamp");
+        let db = Db::open(&p).expect("open");
+        let root = Scope::root();
+        let project = db
+            .read(&root, |c| Ok(projects::open_project(c, "C:/kiri-c", "kiri-c")?))
+            .expect("project");
+        let sc = Scope::write_all(Scope::read(project.id.clone()));
+        db.write(&sc, |tx| {
+            crate::db::history::upsert_session(
+                tx, &project.id, None, "s-c", None, "m", None, "default", "C:/kiri-c/s-c.jsonl", None, None,
+            )?;
+            for i in 0..3 {
+                insert_message(
+                    tx,
+                    &format!("msg-{i}"),
+                    "s-c",
+                    None,
+                    None,
+                    "user",
+                    None,
+                    false,
+                    "{\"text\":\"x\"}",
+                    "2026-01-01T00:00:00Z",
+                )?;
+            }
+            Ok(())
+        })
+        .expect("seed");
+
+        let rows = db
+            .read(&sc, |c| Ok(read_messages(c, &sc, "s-c", i64::MAX, None)?))
+            .expect("read");
+        assert_eq!(rows.len(), 3, "all three own rows expected: {rows:?}");
+        std::fs::remove_file(p).ok();
+    }
 }

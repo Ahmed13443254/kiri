@@ -10,6 +10,7 @@ import { api, type RuleRow } from "../lib/engine";
 import { useStore } from "../lib/store";
 import { Badge, Button, EmptyState, Mono } from "./primitives";
 import { originLabel } from "../lib/labels";
+import { t } from "../lib/i18n";
 
 const SCOPES = ["session", "local", "project", "user", "managed"] as const;
 
@@ -42,7 +43,7 @@ export function Rules() {
     if (!project) return;
     const toolName = tool.trim();
     if (!toolName) {
-      setError("اسم الأداة مطلوب.");
+      setError(t("اسم الأداة مطلوب."));
       return;
     }
     setBusy(true);
@@ -96,10 +97,9 @@ export function Rules() {
     <main className="k-main k-main--page">
       <section className="k-page">
         <header className="k-page__head">
-          <h1>قواعد الصلاحيات</h1>
+          <h1>{t("قواعد الصلاحيات")}</h1>
           <p className="k-note">
-            <Mono>Deny</Mono> يفوز على <Mono>hook</Mono> وعلى <Mono>allow</Mono>. و
-            <Mono>Ask</Mono> يرفع الطلب إلى الواجهة حتى في <Mono>bypass</Mono>.
+            {t("Deny يفوز على hook و allow. و Ask يرفع الطلب إلى الواجهة حتى في bypass.")}
           </p>
         </header>
 
@@ -111,7 +111,7 @@ export function Rules() {
 
         <div className="k-formrow">
           <label className="k-field">
-            <span className="k-label">النوع</span>
+            <span className="k-label">{t("النوع")}</span>
             <select className="k-select" value={ruleType} onChange={(e) => setRuleType(e.target.value as any)}>
               <option value="allow">allow</option>
               <option value="deny">deny</option>
@@ -119,15 +119,15 @@ export function Rules() {
             </select>
           </label>
           <label className="k-field">
-            <span className="k-label">الأداة</span>
+            <span className="k-label">{t("الأداة")}</span>
             <input className="k-input" dir="ltr" value={tool} onChange={(e) => setTool(e.target.value)} placeholder="Bash" />
           </label>
           <label className="k-field k-field--grow">
-            <span className="k-label">النمط (مثال: npm test* أو *)</span>
+            <span className="k-label">{t("النمط (مثال: npm test* أو *)")}</span>
             <input className="k-input k-input--mono" dir="ltr" value={pattern} onChange={(e) => setPattern(e.target.value)} placeholder="npm test*" />
           </label>
           <label className="k-field">
-            <span className="k-label">النطاق</span>
+            <span className="k-label">{t("النطاق")}</span>
             <select className="k-select" value={scope} onChange={(e) => setScope(e.target.value)}>
               {SCOPES.map((s) => (
                 <option key={s} value={s}>{originLabel(s)}</option>
@@ -135,49 +135,50 @@ export function Rules() {
             </select>
           </label>
           <Button variant="primary" busy={busy} onClick={() => void add()} disabled={!project || busy}>
-            إضافة قاعدة
+            {t("إضافة قاعدة")}
           </Button>
         </div>
 
         {rows.length === 0 ? (
-          <EmptyState title="لا قواعد بعد" body="استخدم «السماح دائمًا» في بطاقة الموافقة، أو أضف قاعدة هنا بكتابة الأداة والنمط." />
+          <EmptyState title={t("لا قواعد بعد")} body={t("استخدم «السماح دائمًا» في بطاقة الموافقة، أو أضف قاعدة هنا بكتابة الأداة والنمط.")} />
         ) : (
-          <table className="k-table">
-            <thead>
-              <tr>
-                <th>النوع</th>
-                <th>الأداة</th>
-                <th>النمط</th>
-                <th>النطاق</th>
-                <th>المصدر</th>
-                <th>الحالة</th>
-                <th />
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((r) => (
-                <tr key={r.id}>
-                  <td><Badge variant={r.ruleType === "allow" ? "success" : r.ruleType === "deny" ? "danger" : "warning"}>{r.ruleType}</Badge></td>
-                  <td><Mono>{r.tool}</Mono></td>
-                  <td><Mono>{r.pattern ?? "*"}</Mono></td>
-                  <td>{originLabel(r.scope)}</td>
-                  <td><Badge variant={r.origin === "always_allow" ? "info" : "neutral"}>{originLabel(r.origin)}</Badge></td>
-                  <td>{r.enabled ? "مفعّلة" : "معطّلة"}</td>
-                  <td className="k-table__actions">
-                    <Button variant="ghost" size="sm" onClick={() => void toggle(r)}>
-                      {r.enabled ? "تعطيل" : "تفعيل"}
-                    </Button>
-                    <Button variant="danger-ghost" size="sm" onClick={() => void remove(r)}>
-                      حذف
-                    </Button>
-                  </td>
+          <div className="k-tablewrap">
+            <table className="k-table">
+              <thead>
+                <tr>
+                  <th>{t("النوع")}</th>
+                  <th>{t("الأداة")}</th>
+                  <th>{t("النمط")}</th>
+                  <th>{t("النطاق")}</th>
+                  <th>{t("المصدر")}</th>
+                  <th>{t("الحالة")}</th>
+                  <th />
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {rows.map((r) => (
+                  <tr key={r.id}>
+                    <td><Badge variant={r.ruleType === "allow" ? "success" : r.ruleType === "deny" ? "danger" : "warning"}>{r.ruleType}</Badge></td>
+                    <td><Mono>{r.tool}</Mono></td>
+                    <td><Mono>{r.pattern ?? "*"}</Mono></td>
+                    <td>{originLabel(r.scope)}</td>
+                    <td><Badge variant={r.origin === "always_allow" ? "info" : "neutral"}>{originLabel(r.origin)}</Badge></td>
+                    <td>{r.enabled ? t("مفعّلة") : t("معطّلة")}</td>
+                    <td className="k-table__actions">
+                      <Button variant="ghost" size="sm" onClick={() => void toggle(r)}>
+                        {r.enabled ? t("تعطيل") : t("تفعيل")}
+                      </Button>
+                      <Button variant="danger-ghost" size="sm" onClick={() => void remove(r)}>
+                        {t("حذف")}
+                      </Button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </section>
     </main>
   );
 }
-

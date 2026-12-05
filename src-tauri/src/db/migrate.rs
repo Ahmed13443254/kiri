@@ -8,6 +8,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (2, include_str!("../../migrations/002_blobs_created.sql")),
     (3, include_str!("../../migrations/003_search_index.sql")),
     (4, include_str!("../../migrations/004_turn_prompt_hourly.sql")),
+    (5, include_str!("../../migrations/005_providers.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<()> {
@@ -47,6 +48,29 @@ pub fn apply(conn: &Connection) -> Result<()> {
             [version],
         )?;
         tx.commit()?;
+    }
+
+    // `app_meta` was created by 001 and never written, so `Db::meta()` — which
+    // the About panel reads — always returned null. Stamp it once, after the
+    // schema has settled, with the highest applied version.
+    let applied_version: i64 = conn
+        .query_row(
+            "select coalesce(max(version), 0) from _kiri_migrations",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if applied_version > 0 {
+        let stamped: Option<i64> = conn
+            .query_row("select max(version) from app_meta", [], |r| r.get(0))
+            .ok()
+            .flatten();
+        if stamped.unwrap_or(0) < applied_version {
+            conn.execute(
+                "insert into app_meta (version) values (?1)",
+                [applied_version],
+            )?;
+        }
     }
     Ok(())
 }

@@ -258,7 +258,15 @@ async fn run_command(
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        // A hook that ignores its timeout would otherwise outlive the turn and
+        // keep the pipe open; dropping the future must kill the process.
+        .kill_on_drop(true);
+
+    // Hooks are user-configured shell scripts and get the same credential
+    // filtering as Bash children: a hook that logs its environment must not be
+    // able to capture the provider key.
+    crate::exec::shell::apply_safe_env(&mut child);
 
     let mut child = child.spawn().ok()?;
     if let Some(mut stdin) = child.stdin.take() {

@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"kiri default window capabilities","local":true,"windows":["main"],"permissions":["core:default","dialog:default","fs:default","opener:default"]}}
+{"default":{"identifier":"default","description":"kiri default window capabilities. Only the dialog plugin is granted: every other file and shell operation goes through a command in this crate that scopes the path itself, so a renderer compromise cannot reach the filesystem directly.","local":true,"windows":["main"],"permissions":["core:default","dialog:default"]}}

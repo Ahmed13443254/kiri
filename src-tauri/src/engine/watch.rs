@@ -154,14 +154,22 @@ pub async fn index_file(
     let mut line = String::new();
 
     while reader.read_line(&mut line)? > 0 {
-        pos += line.len() as u64;
+        let len = line.len() as u64;
+        let has_nl = line.ends_with('\n');
         let trimmed = line.trim();
-        if !trimmed.is_empty() {
-            if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-                if index_line(db, &scope, session_id, &v).await? {
-                    added += 1;
-                }
+        if trimmed.is_empty() {
+            pos += len;
+        } else if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            pos += len;
+            if index_line(db, &scope, session_id, &v).await? {
+                added += 1;
             }
+        } else if has_nl {
+            // Complete line that failed JSON parse; skip so we don't stall.
+            pos += len;
+        } else {
+            // Torn line at EOF without newline; retry on the next tick.
+            break;
         }
         line.clear();
     }

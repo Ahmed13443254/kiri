@@ -176,7 +176,7 @@ impl Runtime {
         let rules = settings.rules();
         let cwd = cfg.cwd.clone();
         let session_id = cfg.session_id.clone();
-        let mut api = Client::new(&cfg.base_url, &cfg.api_key);
+        let mut api = Client::new_with_kind(cfg.provider_kind, &cfg.base_url, &cfg.api_key);
         api.set_events(tx.clone());
         Arc::new(Self {
             cfg,
@@ -328,7 +328,9 @@ impl Runtime {
         self.api
             .lock()
             .map(|g| g.clone())
-            .unwrap_or_else(|_| Client::new(&self.cfg.base_url, &self.cfg.api_key))
+            .unwrap_or_else(|_| {
+                Client::new_with_kind(self.cfg.provider_kind, &self.cfg.base_url, &self.cfg.api_key)
+            })
     }
 
     pub fn set_api(&self, c: Client) {
@@ -911,7 +913,7 @@ impl Runtime {
 
 /// Resolve once the runtime is cancelled (parent interrupt, TaskStop flag or
 /// the child's own flag). Polls a cheap atomic; no wake-up plumbing needed.
-async fn wait_while_running(rt: &Arc<Runtime>) {
+pub(crate) async fn wait_while_running(rt: &Arc<Runtime>) {
     loop {
         if rt.is_cancelled() {
             return;
@@ -952,6 +954,7 @@ pub(crate) mod tests {
             one_shot_prompt: None,
             api_key: String::new(),
             base_url: String::new(),
+            provider_kind: crate::api::ProviderKind::Anthropic,
         }
     }
 
