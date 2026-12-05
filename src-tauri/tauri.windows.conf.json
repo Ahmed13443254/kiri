@@ -1,0 +1,11 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "targets": [
+      "nsis"
+    ],
+    "resources": {
+      "../engine/target/release/kiri-engine.exe": "engine/kiri-engine.exe"
+    }
+  }
+}

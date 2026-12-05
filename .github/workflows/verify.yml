@@ -28,6 +28,9 @@ jobs:
       - name: i18n coverage
         run: npm run i18n
 
+      - name: Build frontend
+        run: npm run build
+
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Cache cargo
