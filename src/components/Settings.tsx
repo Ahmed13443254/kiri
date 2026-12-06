@@ -7,9 +7,22 @@ import { useI18n, useT } from "../lib/useI18n";
 import { LANGS, type Lang } from "../lib/i18n";
 import { ProvidersCard } from "./Providers";
 import { Consoles } from "./Consoles";
+import { ModelRoutingTab } from "./settings/ModelRoutingTab";
+import { GuardrailsTab } from "./settings/GuardrailsTab";
+import { SandboxTab } from "./settings/SandboxTab";
+import { AutomationsTab } from "./settings/AutomationsTab";
 
 type Theme = "light" | "dark" | "system";
-type SettingsTab = "general" | "providers" | "extensions" | "shortcuts" | "privacy";
+type SettingsTab =
+  | "general"
+  | "providers"
+  | "routing"
+  | "guardrails"
+  | "sandbox"
+  | "automations"
+  | "extensions"
+  | "shortcuts"
+  | "privacy";
 
 interface CustomColors {
   preset: string;
@@ -45,6 +58,10 @@ export function SettingsScreen() {
   const tabs: { id: SettingsTab; label: string }[] = [
     { id: "general", label: t("عام والمظهر") },
     { id: "providers", label: t("المزوّدون والنماذج") },
+    { id: "routing", label: t("توجيه النماذج") },
+    { id: "guardrails", label: t("الحدود والميزانية") },
+    { id: "sandbox", label: t("العزل والأمان") },
+    { id: "automations", label: t("المهام المجدولة") },
     { id: "extensions", label: t("الوكلاء و MCP") },
     { id: "shortcuts", label: t("الاختصارات") },
     { id: "privacy", label: t("الخصوصية والمشروع") },
@@ -83,6 +100,10 @@ export function SettingsScreen() {
                 <ProvidersCard />
               </div>
             ) : null}
+            {tab === "routing" ? <ModelRoutingTab /> : null}
+            {tab === "guardrails" ? <GuardrailsTab /> : null}
+            {tab === "sandbox" ? <SandboxTab /> : null}
+            {tab === "automations" ? <AutomationsTab /> : null}
             {tab === "extensions" ? (
               <div className="k-settings-section">
                 <Consoles />
@@ -264,6 +285,10 @@ function GeneralAppearanceSection() {
 function ShortcutsSection() {
   const t = useT();
   const rows = [
+    { key: "Ctrl + K", label: t("لوحة الأوامر") },
+    { key: "Ctrl + `", label: t("الطرفية والمشكلات") },
+    { key: "Ctrl + B", label: t("طيّ أو فتح القائمة الجانبية") },
+    { key: "Ctrl + Shift + D", label: t("تبديل المظهر (داكن / فاتح)") },
     { key: "Enter", label: t("إرسال الرسالة") },
     { key: "Shift + Enter", label: t("إدراج سطر جديد") },
     { key: "Escape", label: t("إغلاق النوافذ والقوائم المنبثقة") },

@@ -571,6 +571,8 @@ registerEn({
   "تم تصدير المحادثة": "Transcript exported",
   "{count} خطوات أدوات": "Worked through {count} tool steps",
   "نسخ الرد": "Copy message",
+
+  // ── V2 Phases 1-4 (Diffs, Drawer, PTY, Worktrees) ─────────────────────
   "نقاط الاسترجاع": "Turn checkpoints",
   "تغييرات العمل": "Working tree",
   "آخر التزام": "Last commit",
@@ -597,7 +599,8 @@ registerEn({
   "لا سجلات محرك بعد.": "No engine logs yet.",
   "فروع العمل (Worktrees)": "Worktrees",
   "فروع العمل المتوازية (Worktrees)": "Parallel Worktrees",
-  "أنشئ نسخ عمل Git معزولة لتشغيل عدة جلسات وكيل بالتوازي ومراجعة فروقات كل فرع قبل حذفه.": "Create isolated Git worktrees to run parallel agent sessions and review each branch's diffs before removal.",
+  "أنشئ نسخ عمل Git معزولة لتشغيل عدة جلسات وكيل بالتوازي ومراجعة فروقات كل فرع قبل حذفه.":
+    "Create isolated Git worktrees to run parallel agent sessions and review each branch's diffs before removal.",
   "افتح مجلد مشروع Git لإدارة أشجار العمل المتوازية.": "Open a Git project folder to manage parallel worktrees.",
   "أنشئ مستودع Git أولاً لتفعيل أشجار العمل المتوازية.": "Initialize a Git repository first to enable parallel worktrees.",
   "اسم الفرع الجديد": "New branch name",
@@ -613,4 +616,95 @@ registerEn({
   "إزالة": "Remove",
   "شجرة العمل النشطة": "Active worktree",
   "الطرفية والمشكلات (Ctrl+`)": "Terminal & Problems (Ctrl+`)",
+
+  // ── Phase 5: V2 Settings Studio ───────────────────────────────────────
+  "توجيه النماذج": "Model Routing",
+  "الحدود والميزانية": "Guardrails & Budget",
+  "العزل والأمان": "Sandbox & Security",
+  "المهام المجدولة": "Scheduled Tasks",
+  "الطرفية والمشكلات": "Terminal & Problems",
+  "إعادة للافتراضي": "Reset to defaults",
+  "تم حفظ إعدادات توجيه النماذج": "Model routing settings saved",
+  "افتح مجلدًا لتخصيص توجيه النماذج لهذا المشروع.": "Open a folder to configure model routing for this project.",
+  "النموذج الرئيسي (Main)": "Main model",
+  "يُستخدم في المحادثة والتنفيذ القياسي عند عدم تحديد نموذج للجلسة.":
+    "Used for standard chat and execution when no session model is selected.",
+  "نموذج التخطيط (Plan)": "Plan model",
+  "يُستخدم تلقائياً عند تفعيل وضع الخطة لتحليل المعمارية قبل التعديل.":
+    "Used automatically in Plan mode to analyze architecture before editing.",
+  "نموذج الوكلاء الفرعيين (Subagent)": "Subagent model",
+  "النموذج الافتراضي للوكلاء الفرعيين ما لم يحدد ملف الوكيل نموذجاً خاصاً.":
+    "Default model for subagents unless the agent definition specifies one.",
+  "النموذج السريع (Fast)": "Fast model",
+  "يُستخدم لضغط السياق التلقائي وتقييم خطافات الصلاحيات لتقليل التكلفة.":
+    "Used for auto-compaction and prompt hook checks to reduce cost.",
+  "توجيه النماذج حسب الدور": "Role-based model routing",
+  "اترك أي حقل فارغاً لاستخدام النموذج النشط للجلسة. تُطبَّق التغييرات فوراً على الجلسات الحيّة.":
+    "Leave any field empty to inherit the active session model. Changes apply live immediately.",
+  "ميزانية الجلسة يجب أن تكون رقماً موجباً.": "Session budget must be a positive number.",
+  "الميزانية اليومية يجب أن تكون رقماً موجباً.": "Daily budget must be a positive number.",
+  "تم حفظ إعدادات الحدود والميزانية": "Guardrails and budget settings saved",
+  "افتح مجلدًا لضبط حدود التنفيذ والميزانية لهذا المشروع.":
+    "Open a folder to configure execution guardrails and budgets for this project.",
+  "ضوابط حلقة الوكيل": "Agent loop guardrails",
+  "الحد الأقصى لخطوات الدور": "Max steps per turn",
+  "يوقف الدور تلقائياً إذا تجاوز الوكيل هذا العدد من نداءات الأدوات.":
+    "Automatically halts a turn if the agent exceeds this number of tool steps.",
+  "أقصى عمق للوكلاء الفرعيين": "Max subagent depth",
+  "يمنع التفويض المتكرر اللانهائي بين الوكلاء الفرعيين.":
+    "Prevents unbounded recursive delegation across subagents.",
+  "عتبة كشف الحلقة المفرغة (Doom-Loop)": "Doom-loop detection threshold",
+  "عدد المحاولات الفاشلة المتطابقة المتتالية قبل إيقاف التكرار.":
+    "Consecutive identical failing tool calls before halting the loop.",
+  "حد تفريغ مخرجات الأدوات للقرص (KB)": "Tool output spill cap (KB)",
+  "المخرجات الأكبر من هذا الحد تُحفظ مؤقتاً على القرص لحماية نافذة السياق.":
+    "Outputs larger than this cap spill to temp disk to protect the context window.",
+  "سقف الميزانية (USD)": "Budget caps (USD)",
+  "سقف الجلسة الواحدة ($)": "Per-session cap ($)",
+  "اتركه فارغاً لعدم تقييد الجلسة بميزانية.": "Leave empty for no per-session budget cap.",
+  "السقف اليومي ($)": "Daily cap ($)",
+  "الحد التراكمي للإنفاق اليومي عبر الجلسات.": "Cumulative daily spend cap across sessions.",
+  "الإجراء عند بلوغ الميزانية": "Action on budget limit",
+  "تنبيه فقط مع الاستمرار، أو إيقاف وطلب موافقتك قبل المتابعة.":
+    "Warn and continue, or pause and ask your approval before continuing.",
+  "تنبيه مع الاستمرار": "Warn and continue",
+  "إيقاف وطلب الموافقة": "Pause for approval",
+  "تم حفظ إعدادات العزل والأمان": "Sandbox and security settings saved",
+  "افتح مجلدًا لضبط إعدادات عزل أوامر الصدفة لهذا المشروع.":
+    "Open a folder to configure shell sandbox settings for this project.",
+  "عزل أوامر الصدفة (OS Sandbox)": "OS Shell Sandbox",
+  "يستخدم bwrap على Linux و sandbox-exec على macOS و Job Objects مع حارس المسارات على Windows.":
+    "Uses bwrap on Linux, sandbox-exec on macOS, and Job Objects with path guards on Windows.",
+  "تفعيل العزل لأداة Bash": "Enable Bash sandbox",
+  "تقييد أوامر الصدفة بالمسارات المسموح بها ومنع قراءة الأسرار.":
+    "Restrict shell commands to allowed roots and block access to secret paths.",
+  "سماح تلقائي للأوامر المعزولة بالكامل": "Auto-allow fully sandboxed commands",
+  "يسري فقط على الأنظمة ذات العزل الكامل لنظام الملفات (Linux bwrap / macOS).":
+    "Applies only on platforms with kernel filesystem isolation (Linux bwrap / macOS).",
+  "رفض التنفيذ إذا لم يتوفر محرك العزل": "Fail closed if sandbox unavailable",
+  "يمنع الرجوع للتنفيذ العادي إذا كان العزل غير متاح على الجهاز.":
+    "Blocks falling back to unsandboxed execution when no OS sandbox is available.",
+  "المسارات والاستثناءات": "Paths & exclusions",
+  "المسارات المحظورة (مسار في كل سطر)": "Denied paths (one per line)",
+  "الأوامر المستثناة من العزل (أمر في كل سطر)": "Excluded commands (one per line)",
+  "جذور الكتابة الإضافية (اتركها فارغة لاستخدام مجلد المشروع فقط)":
+    "Extra writable roots (leave empty for project folder only)",
+  "تمت إضافة المهمة المجدولة": "Scheduled task added",
+  "تم حذف المهمة المجدولة": "Scheduled task deleted",
+  "افتح مجلدًا لإنشاء وإدارة المهام المجدولة المحلية.":
+    "Open a folder to create and manage local scheduled tasks.",
+  "المهام المجدولة المحلية (Cron)": "Local Scheduled Tasks (Cron)",
+  "تعمل محلياً داخل التطبيق بدون أي خادم خارجي. تدعم تعابير Cron القياسية أو @hourly و @daily و @every 2h.":
+    "Runs strictly locally inside the app with no external server. Supports 5-field cron, @hourly, @daily, and @every 2h.",
+  "الجدول الزمني": "Schedule",
+  "التعليمات للوكيل": "Agent prompt",
+  "مثال: شغّل الاختبارات ولخّص أي فشل جديد في الكود":
+    "Example: Run the test suite and summarize any new failures",
+  "مهمة متكررة": "Recurring",
+  "تشغيل داخل شجرة عمل معزولة (Worktree)": "Run in isolated Git worktree",
+  "إضافة مهمة مجدولة": "Add scheduled task",
+  "لا مهام مجدولة": "No scheduled tasks",
+  "أضف أول مهمة مجدولة أعلاه لتشغيل فحوصات أو تقارير دورية محلياً.":
+    "Add your first scheduled task above to run periodic local checks or reports.",
+  "التشغيل القادم": "Next run",
 });
