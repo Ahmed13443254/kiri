@@ -32,14 +32,16 @@ pub async fn run(cfg: SessionConfig) -> Result<()> {
 
     let mut cfg = cfg;
     let settings = Settings::load(&cfg);
-    // Read provider API keys into a zeroizing SecretString and immediately scrub
-    // all secret env vars from this process before spawning any hooks/MCP/children.
-    let loaded_key = settings.api_key();
-    if !loaded_key.is_empty() {
-        cfg.api_key = loaded_key;
+    // Preserve the provider key captured from the environment on the single main
+    // thread in `main.rs`; only fall back to `settings.json` when no env key was
+    // supplied. `main.rs` already scrubbed secret env vars before Tokio started.
+    if cfg.api_key.is_empty() {
+        let loaded_key = settings.api_key();
+        if !loaded_key.is_empty() {
+            cfg.api_key = loaded_key;
+        }
     }
     cfg.base_url = settings.base_url();
-    crate::secret::scrub_env_secrets();
     let hook_defs = if cfg.no_hooks {
         Vec::new()
     } else {
@@ -860,7 +862,7 @@ fn max_skill_desc(rt: &Arc<Runtime>) -> usize {
 pub fn build_tools(rt: &Arc<Runtime>) -> Vec<Value> {
     let mut out: Vec<Value> = tools::definitions()
         .into_iter()
-        .map(|mut d| {
+        .map(|d| {
             let mut schema_tool = Value::Object(serde_json::Map::new());
             schema_tool["name"] = d["name"].clone();
             schema_tool["description"] = d["description"].clone();
@@ -1094,7 +1096,7 @@ async fn judge_prompt_hooks(
     rt: &Arc<Runtime>,
     hooks: &[hooks::HookDef],
     tool: &str,
-    input: &Value,
+    _input: &Value,
     payload: &Value,
 ) -> Option<Decision> {
     let mut matching = hooks
@@ -1586,45 +1588,45 @@ async fn handle_control(rt: &Arc<Runtime>, req: crate::protocol::ControlRequest)
                 }
             }
             Ok(json!({
-            "session_id": rt.session_id(),
-            "cwd": rt.cwd().to_string_lossy(),
-            "model": effective_model(rt),
-            "models": model_catalogue(rt),
-            "effort": rt.effective_effort(),
-            "permission_mode": rt.mode().as_str(),
-            "tools": build_tools(rt),
-            "commands": slash_commands(),
-            "agents": crate::subagents::list(&rt).await,
-            "output_style": "default",
-            "available_output_styles": ["default", "concise", "explanatory"],
-            "account": {"kind": "api_key", "key_present": rt.api_client().has_key()},
-            "pid": std::process::id(),
-            "settings": rt.settings().snapshot(),
-            "memory_files": rt.memory.iter().map(|m| json!({
-                "path": m.path.to_string_lossy(), "scope": m.scope
-            })).collect::<Vec<_>>(),
-            "skills": skills::to_json(&rt.skills()),
-            "hooks": rt.hooks().iter().map(|h| json!({
-                "event": h.event,
-                "matcher": h.matcher,
-                "hookType": h.hook_type,
-                "command": h.command,
-                "url": h.url,
-                "timeoutS": h.timeout_s,
-                "enabled": h.enabled,
-            })).collect::<Vec<_>>(),
-            "plugins": rt.setting_array("plugins"),
-            "mcp_servers": rt.mcp_servers(),
-            "hook_events": hooks::EVENTS,
-            "run_config": {
-                "max_turns": rt.cfg.max_turns,
-                "max_budget_usd": rt.cfg.max_budget_micros.map(|m| m as f64 / 1_000_000.0),
-                "input_format": rt.cfg.input_format,
-                "output_format": rt.cfg.output_format,
-                "persist": rt.cfg.persist,
-            },
-        }))
-        },
+                "session_id": rt.session_id(),
+                "cwd": rt.cwd().to_string_lossy(),
+                "model": effective_model(rt),
+                "models": model_catalogue(rt),
+                "effort": rt.effective_effort(),
+                "permission_mode": rt.mode().as_str(),
+                "tools": build_tools(rt),
+                "commands": slash_commands(),
+                "agents": crate::subagents::list(&rt).await,
+                "output_style": "default",
+                "available_output_styles": ["default", "concise", "explanatory"],
+                "account": {"kind": "api_key", "key_present": rt.api_client().has_key()},
+                "pid": std::process::id(),
+                "settings": rt.settings().snapshot(),
+                "memory_files": rt.memory.iter().map(|m| json!({
+                    "path": m.path.to_string_lossy(), "scope": m.scope
+                })).collect::<Vec<_>>(),
+                "skills": skills::to_json(&rt.skills()),
+                "hooks": rt.hooks().iter().map(|h| json!({
+                    "event": h.event,
+                    "matcher": h.matcher,
+                    "hookType": h.hook_type,
+                    "command": h.command,
+                    "url": h.url,
+                    "timeoutS": h.timeout_s,
+                    "enabled": h.enabled,
+                })).collect::<Vec<_>>(),
+                "plugins": rt.setting_array("plugins"),
+                "mcp_servers": rt.mcp_servers(),
+                "hook_events": hooks::EVENTS,
+                "run_config": {
+                    "max_turns": rt.cfg.max_turns,
+                    "max_budget_usd": rt.cfg.max_budget_micros.map(|m| m as f64 / 1_000_000.0),
+                    "input_format": rt.cfg.input_format,
+                    "output_format": rt.cfg.output_format,
+                    "persist": rt.cfg.persist,
+                },
+            }))
+        }
         "interrupt" => {
             rt.cancel();
             rt.api_client().cancel();
@@ -1716,8 +1718,7 @@ async fn handle_control(rt: &Arc<Runtime>, req: crate::protocol::ControlRequest)
 }
 
 /// `reinitialize`: reload settings, hooks, skills and MCP discovery from disk,
-/// and rebuild the API client from the fresh endpoint/key (env precedence).
-/// This is the GUI's reattach path, so it reports the new effective state.
+/// and rebuild the API client while preserving any vault-injected startup key.
 async fn reinitialize(rt: &Arc<Runtime>) -> Value {
     let fresh = Settings::load(&rt.cfg);
     rt.set_settings(fresh.clone());
@@ -1729,13 +1730,10 @@ async fn reinitialize(rt: &Arc<Runtime>) -> Value {
     rt.set_skills(skills::load_all(&rt.cfg, &fresh));
     rt.set_rules(fresh.rules());
 
-    let key = {
-        let k = fresh.api_key();
-        if k.is_empty() {
-            rt.cfg.api_key.clone()
-        } else {
-            k
-        }
+    let key = if !rt.cfg.api_key.is_empty() {
+        rt.cfg.api_key.clone()
+    } else {
+        fresh.api_key()
     };
     let mut api = crate::api::Client::new_with_kind(
         fresh.provider_kind(),
