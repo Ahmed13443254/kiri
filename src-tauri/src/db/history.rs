@@ -64,6 +64,17 @@ pub fn upsert_session(
     Ok(())
 }
 
+pub fn set_session_cwd(conn: &Connection, id: &str, cwd: &str) -> Result<()> {
+    if cwd.trim().is_empty() {
+        return Ok(());
+    }
+    conn.execute(
+        "update sessions set cwd = ?1 where id = ?2",
+        params![cwd, id],
+    )?;
+    Ok(())
+}
+
 pub fn set_session_status(conn: &Connection, id: &str, status: &str, pid: Option<i64>) -> Result<()> {
     conn.execute(
         "update sessions set status = ?1, pid = ?2, updated_at = ?3,
@@ -90,6 +101,19 @@ pub fn set_session_mode(conn: &Connection, id: &str, mode: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn rename_session(conn: &Connection, scope: &Scope, id: &str, title: &str) -> Result<()> {
+    scope.require_write()?;
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("session title cannot be empty");
+    }
+    conn.execute(
+        "update sessions set title = ?1, updated_at = ?2 where id = ?3 and project_id = ?4",
+        params![trimmed, now(), id, scope.project_id],
+    )?;
+    Ok(())
+}
+
 pub fn touch_session(conn: &Connection, id: &str) -> Result<()> {
     conn.execute(
         "update sessions set updated_at = ?1, cost_micros =
@@ -102,7 +126,7 @@ pub fn touch_session(conn: &Connection, id: &str) -> Result<()> {
 
 /// Sessions for a project, newest first. The row stays even when the transcript
 /// is missing: `missing_transcript` tells the GUI to open it read-only.
-pub fn list_sessions(conn: &Connection, project_id: &str,) -> Result<Vec<Value>> {
+pub fn list_sessions(conn: &Connection, project_id: &str) -> Result<Vec<Value>> {
     let mut st = conn.prepare(
         "select s.id, s.title, s.model, s.effort, s.permission_mode, s.status,
                 s.transcript_path, s.pid, s.fork_of, s.cost_micros,
@@ -157,7 +181,7 @@ pub fn list_sessions(conn: &Connection, project_id: &str,) -> Result<Vec<Value>>
 }
 
 pub fn get_session(conn: &Connection, project_id: &str, id: &str) -> Result<Option<Value>> {
-        Ok(conn
+    Ok(conn
         .query_row(
             "select id, title, model, effort, permission_mode, status, transcript_path,
                     cost_micros, created_at, updated_at, pid
@@ -245,4 +269,3 @@ pub fn bump_session_cost(conn: &Connection, session_id: &str) -> Result<()> {
     )?;
     Ok(())
 }
-
