@@ -4,12 +4,24 @@ import { useStore } from "../lib/store";
 import { useI18n } from "../lib/useI18n";
 import { Badge, Button, IconButton, Mono } from "./primitives";
 
+const MAX_TERMINAL_LINES = 2_000;
+const MAX_TERMINAL_CHARS = 48_000;
+
 function stripAnsi(raw: string): string {
   return raw
     .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
     .replace(/\r\n/g, "\n")
     .replace(/\r/g, "");
+}
+
+function capScrollback(text: string): string {
+  const clipped = text.length > MAX_TERMINAL_CHARS ? text.slice(-MAX_TERMINAL_CHARS) : text;
+  const lines = clipped.split("\n");
+  if (lines.length > MAX_TERMINAL_LINES) {
+    return lines.slice(-MAX_TERMINAL_LINES).join("\n");
+  }
+  return clipped;
 }
 
 export function BottomDrawer(props: { open: boolean; onClose: () => void }) {
@@ -27,27 +39,51 @@ export function BottomDrawer(props: { open: boolean; onClose: () => void }) {
 
   const ptyIdRef = useRef<string | null>(null);
   const outRef = useRef<HTMLPreElement>(null);
+  const pendingOutRef = useRef("");
+  const flushTimerRef = useRef<number | null>(null);
   ptyIdRef.current = ptyId;
 
   useEffect(() => {
     let un1: (() => void) | undefined;
     let un2: (() => void) | undefined;
+
+    function flushPendingOutput() {
+      flushTimerRef.current = null;
+      const chunk = pendingOutRef.current;
+      if (!chunk) return;
+      pendingOutRef.current = "";
+      setPtyOutput((prev) => capScrollback(prev + chunk));
+    }
+
     void onPtyOutput((ev) => {
       if (ev.ptyId === ptyIdRef.current) {
-        const clean = stripAnsi(ev.data);
-        setPtyOutput((prev) => (prev + clean).slice(-24_000));
+        pendingOutRef.current += stripAnsi(ev.data);
+        if (pendingOutRef.current.length > MAX_TERMINAL_CHARS) {
+          pendingOutRef.current = pendingOutRef.current.slice(-MAX_TERMINAL_CHARS);
+        }
+        if (flushTimerRef.current === null) {
+          flushTimerRef.current = window.setTimeout(flushPendingOutput, 32);
+        }
       }
     }).then((fn) => {
       un1 = fn;
     });
     void onPtyExit((ev) => {
       if (ev.ptyId === ptyIdRef.current) {
+        if (flushTimerRef.current !== null) {
+          window.clearTimeout(flushTimerRef.current);
+          flushPendingOutput();
+        }
         setPtyDead(true);
       }
     }).then((fn) => {
       un2 = fn;
     });
     return () => {
+      if (flushTimerRef.current !== null) {
+        window.clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
       un1?.();
       un2?.();
     };
@@ -58,6 +94,36 @@ export function BottomDrawer(props: { open: boolean; onClose: () => void }) {
       outRef.current.scrollTop = outRef.current.scrollHeight;
     }
   }, [ptyOutput]);
+
+  useEffect(() => {
+    if (!props.open || tab !== "terminal" || !ptyId || !outRef.current) return;
+    const el = outRef.current;
+    let timer: number | null = null;
+    let lastRows = 0;
+    let lastCols = 0;
+
+    const sendResize = () => {
+      const cols = Math.max(20, Math.min(240, Math.floor((el.clientWidth - 24) / 7.4)));
+      const rows = Math.max(6, Math.min(80, Math.floor((el.clientHeight - 20) / 17.5)));
+      if (rows !== lastRows || cols !== lastCols) {
+        lastRows = rows;
+        lastCols = cols;
+        void api.ptyResize(ptyId, rows, cols).catch(() => {});
+      }
+    };
+
+    const observer = new ResizeObserver(() => {
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(sendResize, 120);
+    });
+    observer.observe(el);
+    sendResize();
+
+    return () => {
+      observer.disconnect();
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [props.open, tab, ptyId]);
 
   useEffect(() => {
     return () => {
@@ -71,6 +137,7 @@ export function BottomDrawer(props: { open: boolean; onClose: () => void }) {
     if (!project) return;
     setPtyErr("");
     setPtyDead(false);
+    pendingOutRef.current = "";
     if (ptyIdRef.current) {
       await api.ptyKill(ptyIdRef.current).catch(() => {});
     }
@@ -172,7 +239,14 @@ export function BottomDrawer(props: { open: boolean; onClose: () => void }) {
                     <Button size="sm" variant="ghost" onClick={() => void sendCtrlC()}>
                       Ctrl+C
                     </Button>
-                    <Button size="sm" variant="ghost" onClick={() => setPtyOutput("")}>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => {
+                        pendingOutRef.current = "";
+                        setPtyOutput("");
+                      }}
+                    >
                       {t("تفريغ")}
                     </Button>
                     <Button size="sm" variant="danger" onClick={() => void killTerminal()}>

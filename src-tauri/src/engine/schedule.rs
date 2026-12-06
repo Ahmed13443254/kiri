@@ -2,18 +2,13 @@
 //
 //   transcript.watch  fs events, 1 s debounce -- tail .jsonl into the index
 //   session.reap      every 30 s  -- pid gone -> interrupted (or done)
+//   idle.hibernate    every 60 s  -- hibernate idle engine children
+//   automation.tick   every 30 s  -- local wakeups & cron_jobs scheduler
 //   checkpoint.gc     hourly      -- unused blobs older than 7 days, bounded
 //   usage.rollup      hourly      -- cached per-hour totals
 //   db.vacuum         weekly, idle only
 //
 // Each claim is a single-row write, not a table scan.
-//
-// There is deliberately no wakeup or cron timer here. The tables exist and the
-// claim helpers exist, but nothing in the product can create a row: there is no
-// command, no setting and no engine message that calls `add_wakeup` or
-// `add_cron`. Two timers that woke every 15 and 30 seconds to scan tables that
-// could never be non-empty were pure battery cost, so they were removed. Wiring
-// a scheduler is a feature, not a timer: when it ships it re-adds the tick.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -249,6 +244,20 @@ async fn automation_tick(host: Arc<Host>) -> Result<()> {
         .read(&Scope::root(), |c| crate::db::background::claim_due_crons(c, 5))
         .unwrap_or_default();
 
+    if crons.is_empty() {
+        return Ok(());
+    }
+
+    let active_model: String = host
+        .db
+        .read(&Scope::root(), |c| {
+            Ok(crate::db::providers::active(c)?
+                .map(|p| p.default_model)
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or_else(|| "claude-opus-5-5".to_string()))
+        })
+        .unwrap_or_else(|_| "claude-opus-5-5".to_string());
+
     for job in crons {
         let id = job.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
         let seed_sid = job.get("sessionId").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -299,12 +308,15 @@ async fn automation_tick(host: Arc<Host>) -> Result<()> {
                 .join(format!("{}-{}", id, uuid::Uuid::new_v4().simple()));
             let _ = std::fs::create_dir_all(wt_dir.parent().unwrap_or(std::path::Path::new(".")));
             let mut cmd = std::process::Command::new("git");
-            for k in [
-                "PATH", "HOME", "USERPROFILE", "TEMP", "TMP", "SYSTEMROOT", "COMSPEC", "PATHEXT",
-            ] {
-                if let Ok(v) = std::env::var(k) {
-                    cmd.env(k, v);
-                }
+            let keep: Vec<(&str, String)> = [
+                "PATH", "HOME", "USERPROFILE", "TEMP", "TMP", "SYSTEMROOT", "COMSPEC", "PATHEXT", "WINDIR",
+            ]
+            .iter()
+            .filter_map(|k| std::env::var(k).ok().map(|v| (*k, v)))
+            .collect();
+            cmd.env_clear();
+            for (k, v) in keep {
+                cmd.env(k, v);
             }
             if let Ok(out) = cmd
                 .args([
@@ -330,6 +342,8 @@ async fn automation_tick(host: Arc<Host>) -> Result<()> {
         let extra = vec![
             "--session-id".to_string(),
             run_sid.clone(),
+            "--model".to_string(),
+            active_model.clone(),
             "--permission-mode".to_string(),
             "dontAsk".to_string(),
         ];
@@ -355,18 +369,20 @@ async fn automation_tick(host: Arc<Host>) -> Result<()> {
                     None,
                     &run_sid,
                     Some(&format!("Cron: {}", cron_expr)),
-                    "claude-opus-5-5",
+                    &active_model,
                     None,
                     "dontAsk",
                     &transcript.to_string_lossy(),
                     Some(pid),
                     None,
-                )
+                )?;
+                crate::db::history::set_session_cwd(tx, &run_sid, &workdir)?;
+                Ok(())
             });
             if child.send_user_prompt(&prompt).await.is_ok() {
                 if let Ok(live) = host.live.lock() {
                     if let Some(l) = live.get(&run_sid) {
-                        l.prompt_sent(&prompt, "dontAsk", "", "claude-opus-5-5");
+                        l.prompt_sent(&prompt, "dontAsk", "", &active_model);
                     }
                 }
             }

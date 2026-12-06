@@ -10,6 +10,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (4, include_str!("../../migrations/004_turn_prompt_hourly.sql")),
     (5, include_str!("../../migrations/005_providers.sql")),
     (6, include_str!("../../migrations/006_v2_upgrades.sql")),
+    (7, include_str!("../../migrations/007_session_cwd.sql")),
 ];
 
 pub fn apply(conn: &Connection) -> Result<()> {
@@ -99,7 +100,7 @@ mod tests {
         let db = Db::open(&dir.join("index.sqlite3")).unwrap();
 
         let version = db.read(&Scope::root(), |c| current(c)).unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
 
         let tables: Vec<String> = db
             .read(&Scope::root(), |c| {
@@ -124,7 +125,16 @@ mod tests {
                 Ok(rows.any(|name| name.as_deref() == Ok("seq_id")))
             })
             .unwrap();
-        assert!(has_seq, "messages.seq_id column must exist in v6");
+        assert!(has_seq, "messages.seq_id column must exist in v6+");
+
+        let has_cwd: bool = db
+            .read(&Scope::root(), |c| {
+                let mut st = c.prepare("pragma table_info(sessions)")?;
+                let mut rows = st.query_map([], |r| r.get::<_, String>(1))?;
+                Ok(rows.any(|name| name.as_deref() == Ok("cwd")))
+            })
+            .unwrap();
+        assert!(has_cwd, "sessions.cwd column must exist in v7");
 
         let proj = db
             .read(&Scope::root(), |c| {
@@ -146,6 +156,7 @@ mod tests {
                 None,
                 None,
             )?;
+            history::set_session_cwd(tx, "sess-mig6", "C:/kiri-mig6-wt")?;
             history::rename_session(tx, &scope, "sess-mig6", "Production Auth Refactor")?;
             Ok(())
         })

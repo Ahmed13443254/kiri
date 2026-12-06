@@ -21,6 +21,17 @@ import { applyLang, readStoredLang, storeLang, t, type Lang } from "./i18n";
 
 const earlyEventBuffer = new Map<string, EngineLine[]>();
 
+function normalizeDiagPath(p: string): string {
+  return p.replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
+}
+
+function sameDiagnosticFile(a: string, b: string): boolean {
+  const na = normalizeDiagPath(a);
+  const nb = normalizeDiagPath(b);
+  if (!na || !nb) return false;
+  return na === nb || na.endsWith(`/${nb}`) || nb.endsWith(`/${na}`);
+}
+
 function applyLine(st: SessionState, line: EngineLine): SessionState {
   switch (line.type) {
     case "system":
@@ -238,7 +249,7 @@ export const useStore = create<Store>((set, get) => {
         try {
           const p = await api.spawnSession({
             projectId: project.id,
-            cwd: project.path,
+            cwd: get().activeWorktree || project.path,
             model: s.model || undefined,
             effort: s.effort ?? undefined,
             permissionMode: s.permissionMode || "default",
@@ -257,492 +268,504 @@ export const useStore = create<Store>((set, get) => {
   }
 
   return {
-  screen: "s01",
-  setScreen: (id) => set({ screen: id }),
-  lang: initialLang,
-  setLang: (lang) => {
-    storeLang(lang);
-    applyLang(lang);
-    set({ lang });
-  },
-  projects: [],
-  activeWorktree: undefined,
-  setActiveWorktree: (path) => set({ activeWorktree: path }),
-  sessions: [],
-  stream: idle(),
-  diagnostics: [],
-  clearDiagnostics: () => set({ diagnostics: [] }),
-  engineLogs: [],
-  clearEngineLogs: () => set({ engineLogs: [] }),
-  lagged: 0,
-  loading: false,
-  providers: [],
+    screen: "s01",
+    setScreen: (id) => set({ screen: id }),
+    lang: initialLang,
+    setLang: (lang) => {
+      storeLang(lang);
+      applyLang(lang);
+      set({ lang });
+    },
+    projects: [],
+    activeWorktree: undefined,
+    setActiveWorktree: (path) => set({ activeWorktree: path }),
+    sessions: [],
+    stream: idle(),
+    diagnostics: [],
+    clearDiagnostics: () => set({ diagnostics: [] }),
+    engineLogs: [],
+    clearEngineLogs: () => set({ engineLogs: [] }),
+    lagged: 0,
+    loading: false,
+    providers: [],
 
-  async bootstrap() {
-    set({ loading: true });
-    try {
-      const projects = await api.listProjects();
-      const first = projects[0];
-      set({ projects, activeProject: first, loading: false, error: undefined });
-      if (first) await get().selectProject(first);
-    } catch (e) {
-      set({ loading: false, error: errText(e) });
-    }
-  },
-
-  /** Providers are global, not per project, so they load once at startup. */
-  async loadProviders() {
-    try {
-      const [providers, active] = await Promise.all([
-        api.listProviders(),
-        api.getActiveProvider().catch(() => null),
-      ]);
-      set({ providers, activeProvider: active ?? providers[0] });
-    } catch {
-      // A host without the provider commands must still boot.
-      set({ providers: [] });
-    }
-  },
-
-  async openProject(path, name) {
-    set({ loading: true });
-    try {
-      const p = await api.openProject(path, name);
-      const projects = await api.listProjects();
-      const match = projects.find((x) => x.id === p.id) ?? p;
-      set({ projects, activeProject: match, loading: false, error: undefined });
-      await get().selectProject(match);
-    } catch (e) {
-      set({ loading: false, error: errText(e) });
-    }
-  },
-
-  /** The native folder picker. Runs in the Rust host, never in the renderer. */
-  async pickProject() {
-    try {
-      const { open } = await import("@tauri-apps/plugin-dialog");
-      const chosen = await open({
-        directory: true,
-        multiple: false,
-        title: t("افتح مجلد مشروع"),
-      });
-      if (typeof chosen !== "string") return;
-      await get().openProject(chosen);
-    } catch (e) {
-      set({ error: errText(e) });
-    }
-  },
-
-  async selectProject(p) {
-    set({ activeProject: p, activeWorktree: undefined, loading: true, error: undefined });
-    try {
-      let sessions = await api.listSessions(p.id);
-      // One-time migration of legacy localStorage session titles into SQLite.
+    async bootstrap() {
+      set({ loading: true });
       try {
-        const raw = localStorage.getItem("kiri.sessionTitles");
-        if (raw) {
-          const map = JSON.parse(raw) as Record<string, string>;
-          const ids = new Set(sessions.map((x) => x.id));
-          let migrated = false;
-          for (const [sid, title] of Object.entries(map)) {
-            if (ids.has(sid) && typeof title === "string" && title.trim()) {
-              await api.renameSession(p.id, sid, title.trim()).catch(() => {});
-              delete map[sid];
-              migrated = true;
+        const projects = await api.listProjects();
+        const first = projects[0];
+        set({ projects, activeProject: first, loading: false, error: undefined });
+        if (first) await get().selectProject(first);
+      } catch (e) {
+        set({ loading: false, error: errText(e) });
+      }
+    },
+
+    /** Providers are global, not per project, so they load once at startup. */
+    async loadProviders() {
+      try {
+        const [providers, active] = await Promise.all([
+          api.listProviders(),
+          api.getActiveProvider().catch(() => null),
+        ]);
+        set({ providers, activeProvider: active ?? providers[0] });
+      } catch {
+        // A host without the provider commands must still boot.
+        set({ providers: [] });
+      }
+    },
+
+    async openProject(path, name) {
+      set({ loading: true });
+      try {
+        const p = await api.openProject(path, name);
+        const projects = await api.listProjects();
+        const match = projects.find((x) => x.id === p.id) ?? p;
+        set({ projects, activeProject: match, loading: false, error: undefined });
+        await get().selectProject(match);
+      } catch (e) {
+        set({ loading: false, error: errText(e) });
+      }
+    },
+
+    /** The native folder picker. Runs in the Rust host, never in the renderer. */
+    async pickProject() {
+      try {
+        const { open } = await import("@tauri-apps/plugin-dialog");
+        const chosen = await open({
+          directory: true,
+          multiple: false,
+          title: t("افتح مجلد مشروع"),
+        });
+        if (typeof chosen !== "string") return;
+        await get().openProject(chosen);
+      } catch (e) {
+        set({ error: errText(e) });
+      }
+    },
+
+    async selectProject(p) {
+      set({ activeProject: p, activeWorktree: undefined, loading: true, error: undefined });
+      try {
+        let sessions = await api.listSessions(p.id);
+        // One-time migration of legacy localStorage session titles into SQLite.
+        try {
+          const raw = localStorage.getItem("kiri.sessionTitles");
+          if (raw) {
+            const map = JSON.parse(raw) as Record<string, string>;
+            const ids = new Set(sessions.map((x) => x.id));
+            let migrated = false;
+            for (const [sid, title] of Object.entries(map)) {
+              if (ids.has(sid) && typeof title === "string" && title.trim()) {
+                await api.renameSession(p.id, sid, title.trim()).catch(() => {});
+                delete map[sid];
+                migrated = true;
+              }
+            }
+            if (Object.keys(map).length === 0) {
+              localStorage.removeItem("kiri.sessionTitles");
+            } else if (migrated) {
+              localStorage.setItem("kiri.sessionTitles", JSON.stringify(map));
+            }
+            if (migrated) {
+              sessions = await api.listSessions(p.id);
             }
           }
-          if (Object.keys(map).length === 0) {
-            localStorage.removeItem("kiri.sessionTitles");
-          } else if (migrated) {
-            localStorage.setItem("kiri.sessionTitles", JSON.stringify(map));
-          }
-          if (migrated) {
-            sessions = await api.listSessions(p.id);
-          }
+        } catch {
+          /* ignore malformed legacy localStorage */
         }
-      } catch {
-        /* ignore malformed legacy localStorage */
+        set({ sessions, loading: false });
+        const first = sessions.find((s) => s.status === "active") ?? sessions[0];
+        if (first) {
+          await get().selectSession(first);
+        } else {
+          set({ activeSession: undefined, stream: idle() });
+        }
+      } catch (e) {
+        set({ loading: false, error: errText(e) });
       }
-      set({ sessions, loading: false });
-      const first = sessions.find((s) => s.status === "active") ?? sessions[0];
-      if (first) {
-        await get().selectSession(first);
-      } else {
-        set({ activeSession: undefined, stream: idle() });
+    },
+
+    async selectSession(s) {
+      set({ activeSession: s });
+      await get().loadSession(s);
+    },
+
+    async loadSession(s) {
+      const project = get().activeProject;
+      if (!project) return;
+
+      set({ loading: true, error: undefined });
+
+      // The transcript is the source of truth: load it from disk, not from memory.
+      // A failure here must surface: silently rendering an empty transcript hides
+      // a broken index behind a screen that looks like a fresh session.
+      let stored: Entry[] = [];
+      let loadError: string | undefined;
+      try {
+        const messages = await api.readMessages(project.id, s.id);
+        stored = messagesToEntries(messages, s.model);
+      } catch (e) {
+        loadError = errText(e);
       }
-    } catch (e) {
-      set({ loading: false, error: errText(e) });
-    }
-  },
 
-  async selectSession(s) {
-    set({ activeSession: s });
-    await get().loadSession(s);
-  },
+      const prev = get().stream;
+      const same = prev.sessionId === s.id;
+      const base = same ? prev : emptyState(s.id);
 
-  async loadSession(s) {
-    const project = get().activeProject;
-    if (!project) return;
+      set({
+        stream: {
+          ...base,
+          sessionId: s.id,
+          cwd: project.path,
+          model: s.model || base.model,
+          effort: s.effort ?? base.effort,
+          permissionMode: s.permissionMode || base.permissionMode,
+          status: (s.status as SessionState["status"]) ?? base.status,
+          entries: stored.length > 0 ? stored : base.entries,
+        },
+        loading: false,
+        error: loadError,
+      });
+    },
 
-    set({ loading: true, error: undefined });
+    async deleteSession(s) {
+      const project = get().activeProject;
+      if (!project) return;
+      try {
+        await api.deleteSession(project.id, s.id);
+        const sessions = get().sessions.filter((row) => row.id !== s.id);
+        if (get().activeSession?.id !== s.id) {
+          set({ sessions, error: undefined });
+          return;
+        }
+        const next = sessions[0];
+        set({ sessions, activeSession: next, stream: idle(), error: undefined });
+        if (next) await get().loadSession(next);
+      } catch (e) {
+        set({ error: errText(e) });
+      }
+    },
 
-    // The transcript is the source of truth: load it from disk, not from memory.
-    // A failure here must surface: silently rendering an empty transcript hides
-    // a broken index behind a screen that looks like a fresh session.
-    let stored: Entry[] = [];
-    let loadError: string | undefined;
-    try {
-      const messages = await api.readMessages(project.id, s.id);
-      stored = messagesToEntries(messages, s.model);
-    } catch (e) {
-      loadError = errText(e);
-    }
+    async newSession(): Promise<SessionRow | undefined> {
+      const project = get().activeProject;
+      if (!project) {
+        set({ error: t("افتح مشروعاً أولاً.") });
+        return undefined;
+      }
+      const mode = get().stream.permissionMode || "default";
+      const provider = get().activeProvider;
+      const model = get().stream.model || provider?.default_model || "";
+      const effort = get().stream.effort;
+      try {
+        const p = await api.spawnSession({
+          projectId: project.id,
+          cwd: get().activeWorktree || project.path,
+          model: model || undefined,
+          effort: effort || undefined,
+          permissionMode: mode,
+          providerId: provider?.id,
+        });
+        const session: SessionRow = {
+          id: p.sessionId,
+          title: t("جلسة جديدة"),
+          model,
+          effort: effort || null,
+          permissionMode: mode,
+          status: "active",
+          transcriptPath: "",
+          missingTranscript: false,
+          pid: p.pid,
+          costMicros: 0,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          turnCount: 0,
+        };
+        set((st) => {
+          let nextStream: SessionState = {
+            ...emptyState(session.id),
+            model: session.model,
+            effort: session.effort ?? "",
+            permissionMode: mode,
+          };
+          const early = earlyEventBuffer.get(session.id);
+          if (early && early.length > 0) {
+            earlyEventBuffer.delete(session.id);
+            for (const ev of early) {
+              nextStream = applyLine(nextStream, ev);
+            }
+          }
+          return {
+            sessions: [session, ...st.sessions.filter((x) => x.id !== session.id)],
+            activeSession: session,
+            stream: nextStream,
+            error: undefined,
+          };
+        });
+        return session;
+      } catch (e) {
+        set({ error: errText(e) });
+        return undefined;
+      }
+    },
 
-    const prev = get().stream;
-    const same = prev.sessionId === s.id;
-    const base = same ? prev : emptyState(s.id);
+    async send(text, images) {
+      if (!text.trim() && (!images || images.length === 0)) return;
+      // Two guards, not one. `PromptComposer` blocks on `busy`, but the store is
+      // also reached from the retry button and from resume, and a double-submit
+      // there would push the same prompt twice into a live engine.
+      if (sending) return;
+      if (get().stream.status === "running") return;
+      sending = true;
+      try {
+        await sendInner(text, images);
+      } finally {
+        sending = false;
+      }
+    },
 
-    set({
-      stream: {
-        ...base,
-        sessionId: s.id,
-        cwd: project.path,
-        model: s.model || base.model,
-        effort: s.effort ?? base.effort,
-        permissionMode: s.permissionMode || base.permissionMode,
-        status: (s.status as SessionState["status"]) ?? base.status,
-        entries: stored.length > 0 ? stored : base.entries,
-      },
-      loading: false,
-      error: loadError,
-    });
-  },
+    async interrupt(cancelQueued) {
+      const s = get().activeSession;
+      if (!s) return;
+      try {
+        await api.interrupt(s.id, cancelQueued ?? false);
+        set({ stream: { ...get().stream, status: "interrupted" } });
+      } catch (e) {
+        set({ error: errText(e) });
+      }
+    },
 
-  async deleteSession(s) {
-    const project = get().activeProject;
-    if (!project) return;
-    try {
-      await api.deleteSession(project.id, s.id);
-      const sessions = get().sessions.filter((row) => row.id !== s.id);
-      if (get().activeSession?.id !== s.id) {
-        set({ sessions, error: undefined });
+    async decide(requestId, behavior, extra) {
+      const s = get().activeSession;
+      if (!s) {
+        set({ error: t("لا جلسة نشطة لاستلام القرار.") });
         return;
       }
-      const next = sessions[0];
-      set({ sessions, activeSession: next, stream: idle(), error: undefined });
-      if (next) await get().loadSession(next);
-    } catch (e) {
-      set({ error: errText(e) });
-    }
-  },
-
-  async newSession(): Promise<SessionRow | undefined> {
-    const project = get().activeProject;
-    if (!project) {
-      set({ error: t("افتح مشروعاً أولاً.") });
-      return undefined;
-    }
-    const mode = get().stream.permissionMode || "default";
-    const provider = get().activeProvider;
-    const model = get().stream.model || provider?.default_model || "";
-    const effort = get().stream.effort;
-    try {
-      const p = await api.spawnSession({
-        projectId: project.id,
-        cwd: get().activeWorktree || project.path,
-        model: model || undefined,
-        effort: effort || undefined,
-        permissionMode: mode,
-        providerId: provider?.id,
-      });
-      const session: SessionRow = {
-        id: p.sessionId,
-        title: t("جلسة جديدة"),
-        model,
-        effort: effort || null,
-        permissionMode: mode,
-        status: "active",
-        transcriptPath: "",
-        missingTranscript: false,
-        pid: p.pid,
-        costMicros: 0,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-        turnCount: 0,
-      };
-      set((st) => {
-        let nextStream: SessionState = {
-          ...emptyState(session.id),
-          model: session.model,
-          effort: session.effort ?? "",
-          permissionMode: mode,
-        };
-        const early = earlyEventBuffer.get(session.id);
-        if (early && early.length > 0) {
-          earlyEventBuffer.delete(session.id);
-          for (const ev of early) {
-            nextStream = applyLine(nextStream, ev);
-          }
-        }
-        return {
-          sessions: [session, ...st.sessions.filter((x) => x.id !== session.id)],
-          activeSession: session,
-          stream: nextStream,
-          error: undefined,
-        };
-      });
-      return session;
-    } catch (e) {
-      set({ error: errText(e) });
-      return undefined;
-    }
-  },
-
-  async send(text, images) {
-    if (!text.trim() && (!images || images.length === 0)) return;
-    // Two guards, not one. `PromptComposer` blocks on `busy`, but the store is
-    // also reached from the retry button and from resume, and a double-submit
-    // there would push the same prompt twice into a live engine.
-    if (sending) return;
-    if (get().stream.status === "running") return;
-    sending = true;
-    try {
-      await sendInner(text, images);
-    } finally {
-      sending = false;
-    }
-  },
-
-  async interrupt(cancelQueued) {
-    const s = get().activeSession;
-    if (!s) return;
-    try {
-      await api.interrupt(s.id, cancelQueued ?? false);
-      set({ stream: { ...get().stream, status: "interrupted" } });
-    } catch (e) {
-      set({ error: errText(e) });
-    }
-  },
-
-  async decide(requestId, behavior, extra) {
-    const s = get().activeSession;
-    if (!s) {
-      set({ error: t("لا جلسة نشطة لاستلام القرار.") });
-      return;
-    }
-    set({ error: undefined });
-    // Optimistic: the row is resolved on the engine side and in the index.
-    set((st) => ({
-      stream: {
-        ...st.stream,
-        prompts: st.stream.prompts.map((p) =>
-          p.requestId === requestId
-            ? { ...p, status: behavior === "allow" ? "allowed" : "denied" }
-            : p,
-        ),
-      },
-    }));
-    try {
-      await api.answerPermission({ sessionId: s.id, requestId, behavior, ...extra });
-    } catch (e) {
-      // The engine is still waiting; the prompt must not disappear.
+      set({ error: undefined });
+      // Optimistic: the row is resolved on the engine side and in the index.
       set((st) => ({
-        error: errText(e),
         stream: {
           ...st.stream,
           prompts: st.stream.prompts.map((p) =>
-            p.requestId === requestId ? { ...p, status: "pending" } : p,
+            p.requestId === requestId
+              ? { ...p, status: behavior === "allow" ? "allowed" : "denied" }
+              : p,
           ),
         },
       }));
-    }
-  },
+      try {
+        await api.answerPermission({ sessionId: s.id, requestId, behavior, ...extra });
+      } catch (e) {
+        // The engine is still waiting; the prompt must not disappear.
+        set((st) => ({
+          error: errText(e),
+          stream: {
+            ...st.stream,
+            prompts: st.stream.prompts.map((p) =>
+              p.requestId === requestId ? { ...p, status: "pending" } : p,
+            ),
+          },
+        }));
+      }
+    },
 
-  async answerQuestion(requestId, answers, response) {
-    const s = get().activeSession;
-    if (!s) {
-      set({ error: t("لا جلسة نشطة لاستلام الإجابة.") });
-      return;
-    }
-    set((st) => ({
-      stream: {
-        ...st.stream,
-        questions: st.stream.questions.map((q) =>
-          q.requestId === requestId ? { ...q, status: "answered" } : q,
-        ),
-      },
-    }));
-    try {
-      await api.answerPermission({
-        sessionId: s.id,
-        requestId,
-        behavior: "allow",
-        answers,
-        response,
-      });
-    } catch (e) {
+    async answerQuestion(requestId, answers, response) {
+      const s = get().activeSession;
+      if (!s) {
+        set({ error: t("لا جلسة نشطة لاستلام الإجابة.") });
+        return;
+      }
       set((st) => ({
-        error: errText(e),
         stream: {
           ...st.stream,
           questions: st.stream.questions.map((q) =>
-            q.requestId === requestId ? { ...q, status: "pending" } : q,
+            q.requestId === requestId ? { ...q, status: "answered" } : q,
           ),
         },
       }));
-    }
-  },
+      try {
+        await api.answerPermission({
+          sessionId: s.id,
+          requestId,
+          behavior: "allow",
+          answers,
+          response,
+        });
+      } catch (e) {
+        set((st) => ({
+          error: errText(e),
+          stream: {
+            ...st.stream,
+            questions: st.stream.questions.map((q) =>
+              q.requestId === requestId ? { ...q, status: "pending" } : q,
+            ),
+          },
+        }));
+      }
+    },
 
-  async setMode(mode) {
-    const s = get().activeSession;
-    set((st) => ({ stream: { ...st.stream, permissionMode: mode } }));
-    if (!s) return;
-    try {
-      await api.setPermissionMode(s.id, mode);
-    } catch (e) {
-      set({ error: errText(e) });
-    }
-  },
+    async setMode(mode) {
+      const s = get().activeSession;
+      set((st) => ({ stream: { ...st.stream, permissionMode: mode } }));
+      if (!s) return;
+      try {
+        await api.setPermissionMode(s.id, mode);
+      } catch (e) {
+        set({ error: errText(e) });
+      }
+    },
 
-  async setModel(model, effort) {
-    const s = get().activeSession;
-    const nextEffort = effort ?? get().stream.effort;
-    set((st) => ({
-      stream: { ...st.stream, model, effort: nextEffort },
-      activeSession: st.activeSession ? { ...st.activeSession, model, effort: nextEffort } : undefined,
-      sessions: st.sessions.map((row) => row.id === s?.id ? { ...row, model, effort: nextEffort } : row),
-      error: undefined,
-    }));
-    if (!s) return;
-    try {
-      await api.setModel(s.id, model, nextEffort);
-    } catch (e) {
+    async setModel(model, effort) {
+      const s = get().activeSession;
+      const nextEffort = effort ?? get().stream.effort;
       set((st) => ({
-        stream: st.activeSession?.id === s.id ? { ...st.stream, model: s.model, effort: s.effort ?? "" } : st.stream,
-        activeSession: st.activeSession?.id === s.id ? s : st.activeSession,
-        sessions: st.sessions.map((row) => row.id === s.id ? s : row),
-        error: errText(e),
+        stream: { ...st.stream, model, effort: nextEffort },
+        activeSession: st.activeSession ? { ...st.activeSession, model, effort: nextEffort } : undefined,
+        sessions: st.sessions.map((row) => row.id === s?.id ? { ...row, model, effort: nextEffort } : row),
+        error: undefined,
       }));
-    }
-  },
+      if (!s) return;
+      try {
+        await api.setModel(s.id, model, nextEffort);
+      } catch (e) {
+        set((st) => ({
+          stream: st.activeSession?.id === s.id ? { ...st.stream, model: s.model, effort: s.effort ?? "" } : st.stream,
+          activeSession: st.activeSession?.id === s.id ? s : st.activeSession,
+          sessions: st.sessions.map((row) => row.id === s.id ? s : row),
+          error: errText(e),
+        }));
+      }
+    },
 
-  /**
-   * Switch the provider used for the next spawn. Existing sessions keep the
-   * provider they were started with — the engine child already holds its base
-   * URL and key, so changing the store here must not pretend otherwise.
-   */
-  async setProvider(providerId) {
-    const provider = get().providers.find((p) => p.id === providerId);
-    if (!provider) return;
-    set({ activeProvider: provider, error: undefined });
-    try {
-      await api.setActiveProvider(providerId);
-      set((st) => ({
-        stream: st.activeSession ? st.stream : { ...st.stream, model: provider.default_model },
-      }));
-    } catch (e) {
-      set({ error: errText(e) });
-    }
-  },
+    /**
+     * Switch the provider used for the next spawn. Existing sessions keep the
+     * provider they were started with — the engine child already holds its base
+     * URL and key, so changing the store here must not pretend otherwise.
+     */
+    async setProvider(providerId) {
+      const provider = get().providers.find((p) => p.id === providerId);
+      if (!provider) return;
+      set({ activeProvider: provider, error: undefined });
+      try {
+        await api.setActiveProvider(providerId);
+        set((st) => ({
+          stream: st.activeSession ? st.stream : { ...st.stream, model: provider.default_model },
+        }));
+      } catch (e) {
+        set({ error: errText(e) });
+      }
+    },
 
-  handleLine(sessionId, line) {
-    // Capture diagnostics & structured engine telemetry for the BottomDrawer tabs.
-    const anyLine = line as any;
-    const nowIso = new Date().toLocaleTimeString([], { hour12: false });
-    if (anyLine?.type === "diagnostics") {
-      const file = String(anyLine.file ?? "");
-      const checker = String(anyLine.checker ?? "checker");
-      const incoming = Array.isArray(anyLine.items) ? (anyLine.items as DiagnosticItem[]) : [];
-      set((st) => {
-        const kept = file
-          ? st.diagnostics.filter((d) => d.file !== file)
-          : [];
+    handleLine(sessionId, line) {
+      // Capture diagnostics & structured engine telemetry for the BottomDrawer tabs.
+      const anyLine = line as any;
+      const nowIso = new Date().toLocaleTimeString([], { hour12: false });
+      if (anyLine?.type === "diagnostics") {
+        const file = String(anyLine.file ?? "");
+        const checker = String(anyLine.checker ?? "checker");
+        const incoming = Array.isArray(anyLine.items) ? (anyLine.items as DiagnosticItem[]) : [];
+        set((st) => {
+          const incomingFiles = incoming.map((d) => d.file).filter(Boolean);
+          const kept = st.diagnostics.filter((d) => {
+            if (file && sameDiagnosticFile(d.file, file)) return false;
+            if (incomingFiles.some((f) => sameDiagnosticFile(d.file, f))) return false;
+            return true;
+          });
+          const seenKeys = new Set<string>();
+          const merged: DiagnosticItem[] = [];
+          for (const item of [...incoming, ...kept]) {
+            const key = `${normalizeDiagPath(item.file)}:${item.line}:${item.column}:${item.message}`;
+            if (!seenKeys.has(key)) {
+              seenKeys.add(key);
+              merged.push(item);
+            }
+          }
+          const logEntry: EngineLogEntry = {
+            id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            at: nowIso,
+            kind: "diag",
+            text: `${checker}: ${incoming.length} problem(s)${file ? ` (${file})` : ""}`,
+          };
+          return {
+            diagnostics: merged.slice(0, 100),
+            engineLogs: [...st.engineLogs, logEntry].slice(-200),
+          };
+        });
+      } else if (anyLine?.type === "system") {
+        const sub = String(anyLine.subtype ?? "");
+        let logEntry: EngineLogEntry | null = null;
+        if (sub === "init") {
+          const mcps = Array.isArray(anyLine.mcp_servers) ? anyLine.mcp_servers : [];
+          const mcpDesc = mcps
+            .map((m: any) => `${m?.name ?? "?"}:${m?.status ?? "?"}`)
+            .join(", ");
+          logEntry = {
+            id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            at: nowIso,
+            kind: "mcp",
+            text: `init model=${anyLine.model ?? ""} mode=${anyLine.permissionMode ?? ""}${mcpDesc ? ` | mcp=[${mcpDesc}]` : ""}`,
+          };
+        } else if (sub === "informational" && anyLine.message) {
+          logEntry = {
+            id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            at: nowIso,
+            kind: anyLine.level === "warning" ? "warn" : "info",
+            text: String(anyLine.message),
+          };
+        } else if (sub === "compact_boundary") {
+          logEntry = {
+            id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            at: nowIso,
+            kind: "cache",
+            text: `compact ${anyLine.pre_tokens ?? "?"} -> ${anyLine.post_tokens ?? "?"} tokens`,
+          };
+        }
+        if (logEntry) {
+          set((st) => ({ engineLogs: [...st.engineLogs, logEntry!].slice(-200) }));
+        }
+      } else if (anyLine?.type === "result") {
+        const u = anyLine.usage ?? {};
+        const cacheRead = Number(u.cache_read_input_tokens ?? 0);
+        const cacheCreate = Number(u.cache_creation_input_tokens ?? 0);
         const logEntry: EngineLogEntry = {
           id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           at: nowIso,
-          kind: "diag",
-          text: `${checker}: ${incoming.length} problem(s)${file ? ` (${file})` : ""}`,
+          kind: cacheRead > 0 ? "cache" : "api",
+          text: `turn ${anyLine.subtype ?? "done"} ${anyLine.duration_ms ?? 0}ms | in=${u.input_tokens ?? 0} out=${u.output_tokens ?? 0} cache_read=${cacheRead} cache_write=${cacheCreate}`,
         };
-        return {
-          diagnostics: [...incoming, ...kept].slice(0, 100),
-          engineLogs: [...st.engineLogs, logEntry].slice(-200),
-        };
-      });
-    } else if (anyLine?.type === "system") {
-      const sub = String(anyLine.subtype ?? "");
-      let logEntry: EngineLogEntry | null = null;
-      if (sub === "init") {
-        const mcps = Array.isArray(anyLine.mcp_servers) ? anyLine.mcp_servers : [];
-        const mcpDesc = mcps
-          .map((m: any) => `${m?.name ?? "?"}:${m?.status ?? "?"}`)
-          .join(", ");
-        logEntry = {
-          id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          at: nowIso,
-          kind: "mcp",
-          text: `init model=${anyLine.model ?? ""} mode=${anyLine.permissionMode ?? ""}${mcpDesc ? ` | mcp=[${mcpDesc}]` : ""}`,
-        };
-      } else if (sub === "informational" && anyLine.message) {
-        logEntry = {
-          id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          at: nowIso,
-          kind: anyLine.level === "warning" ? "warn" : "info",
-          text: String(anyLine.message),
-        };
-      } else if (sub === "compact_boundary") {
-        logEntry = {
-          id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          at: nowIso,
-          kind: "cache",
-          text: `compact ${anyLine.pre_tokens ?? "?"} -> ${anyLine.post_tokens ?? "?"} tokens`,
-        };
+        set((st) => ({ engineLogs: [...st.engineLogs, logEntry].slice(-200) }));
       }
-      if (logEntry) {
-        set((st) => ({ engineLogs: [...st.engineLogs, logEntry!].slice(-200) }));
-      }
-    } else if (anyLine?.type === "result") {
-      const u = anyLine.usage ?? {};
-      const cacheRead = Number(u.cache_read_input_tokens ?? 0);
-      const cacheCreate = Number(u.cache_creation_input_tokens ?? 0);
-      const logEntry: EngineLogEntry = {
-        id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        at: nowIso,
-        kind: cacheRead > 0 ? "cache" : "api",
-        text: `turn ${anyLine.subtype ?? "done"} ${anyLine.duration_ms ?? 0}ms | in=${u.input_tokens ?? 0} out=${u.output_tokens ?? 0} cache_read=${cacheRead} cache_write=${cacheCreate}`,
-      };
-      set((st) => ({ engineLogs: [...st.engineLogs, logEntry].slice(-200) }));
-    }
 
-    // Read the stream inside the `set` updater, never once up front: several
-    // lines can arrive before React re-renders, and a snapshot taken at entry
-    // would make each of them overwrite the previous one's work.
-    set((snap) => {
-      const st = snap.stream;
-      if (st.sessionId !== sessionId) {
-        const buf = earlyEventBuffer.get(sessionId) ?? [];
-        if (buf.length < 100) {
-          buf.push(line);
-          earlyEventBuffer.set(sessionId, buf);
+      // Read the stream inside the `set` updater, never once up front: several
+      // lines can arrive before React re-renders, and a snapshot taken at entry
+      // would make each of them overwrite the previous one's work.
+      set((snap) => {
+        const st = snap.stream;
+        if (st.sessionId !== sessionId) {
+          const buf = earlyEventBuffer.get(sessionId) ?? [];
+          if (buf.length < 100) {
+            buf.push(line);
+            earlyEventBuffer.set(sessionId, buf);
+          }
+          return {};
         }
-        return {};
-      }
-      return { stream: applyLine(st, line) };
-    });
+        return { stream: applyLine(st, line) };
+      });
 
-    // A finished turn changes the index rows (cost, status, turn count), so the
-    // session list is refreshed — outside the reducer, which stays pure.
-    if (line.type === "result") {
-      const project = get().activeProject;
-      if (project) {
-        void api.listSessions(project.id).then((sessions) => {
-          set((state) => ({
-            sessions,
-            activeSession: sessions.find((row) => row.id === state.activeSession?.id) ?? state.activeSession,
-          }));
-        }).catch(() => {});
+      // A finished turn changes the index rows (cost, status, turn count), so the
+      // session list is refreshed — outside the reducer, which stays pure.
+      if (line.type === "result") {
+        const project = get().activeProject;
+        if (project) {
+          void api.listSessions(project.id).then((sessions) => {
+            set((state) => ({
+              sessions,
+              activeSession: sessions.find((row) => row.id === state.activeSession?.id) ?? state.activeSession,
+            }));
+          }).catch(() => {});
+        }
       }
-    }
-  },
+    },
   };
 });
 
