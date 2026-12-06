@@ -339,7 +339,8 @@ pub(crate) async fn spawn_child_wired(
 }
 
 /// Return a live `EngineChild` for `session_id`, transparently resuming it
-/// from SQLite if it was hibernated due to idle timeout.
+/// from SQLite in its original working directory (or project root fallback)
+/// if it was hibernated due to idle timeout.
 pub async fn ensure_live_child(
     host: &Arc<Host>,
     session_id: &str,
@@ -349,12 +350,13 @@ pub async fn ensure_live_child(
         return Ok(child);
     }
 
-    let row: Option<(String, String, String, String, String, String)> = {
+    let row: Option<(String, String, String, String, String, String, String)> = {
         let scope = Scope::root();
         host.db
             .read(&scope, |c| {
                 Ok(c.query_row(
-                    "select s.project_id, s.model, coalesce(s.effort, ''), s.permission_mode, s.transcript_path, p.path
+                    "select s.project_id, s.model, coalesce(s.effort, ''), s.permission_mode,
+                            s.transcript_path, coalesce(nullif(s.cwd, ''), p.path), p.path
                        from sessions s
                        join projects p on p.id = s.project_id
                       where s.id = ?1",
@@ -367,6 +369,7 @@ pub async fn ensure_live_child(
                             r.get::<_, String>(3)?,
                             r.get::<_, String>(4)?,
                             r.get::<_, String>(5)?,
+                            r.get::<_, String>(6)?,
                         ))
                     },
                 )
@@ -375,8 +378,14 @@ pub async fn ensure_live_child(
             .map_err(|e| e.to_string())?
     };
 
-    let Some((project_id, model, effort, mode, transcript_path, workdir)) = row else {
+    let Some((project_id, model, effort, mode, transcript_path, session_cwd, project_path)) = row else {
         return Err(format!("no live engine for session {session_id}"));
+    };
+
+    let workdir = if std::path::Path::new(&session_cwd).is_dir() {
+        session_cwd
+    } else {
+        project_path
     };
 
     let resume_arg = if !transcript_path.is_empty() && std::path::Path::new(&transcript_path).exists() {
@@ -546,6 +555,7 @@ pub async fn spawn_session(
             Some(pid),
             fork_of.as_deref(),
         )?;
+        crate::db::history::set_session_cwd(tx, &id, &workdir)?;
         Ok(())
     })
     .map_err(|e| e.to_string())?;
@@ -1901,24 +1911,27 @@ pub async fn git_diff_scope(
             }
         }
         _ => {
-            // "working": capture tracked + untracked via a temporary GIT_INDEX_FILE without modifying .git/index.
+            // "working": capture tracked + untracked via a temporary GIT_INDEX_FILE
+            // populated with `read-tree HEAD` so both main repos and Git worktrees work cleanly.
             let temp_idx = TempFileGuard(
                 std::env::temp_dir()
                     .join(format!("kiri-diff-idx-{}", uuid::Uuid::new_v4().simple())),
             );
-            let real_idx = std::path::Path::new(&root).join(".git").join("index");
-            if real_idx.exists() {
-                let _ = std::fs::copy(&real_idx, &temp_idx.0);
-            }
-            let _ = safe_git_cmd()
-                .env("GIT_INDEX_FILE", &temp_idx.0)
-                .args(["-C", &root, "add", "-A"])
-                .output();
             let has_head = safe_git_cmd()
                 .args(["-C", &root, "rev-parse", "--verify", "HEAD"])
                 .output()
                 .map(|o| o.status.success())
                 .unwrap_or(false);
+            if has_head {
+                let _ = safe_git_cmd()
+                    .env("GIT_INDEX_FILE", &temp_idx.0)
+                    .args(["-C", &root, "read-tree", "HEAD"])
+                    .output();
+            }
+            let _ = safe_git_cmd()
+                .env("GIT_INDEX_FILE", &temp_idx.0)
+                .args(["-C", &root, "add", "-A"])
+                .output();
             let diff_args: Vec<&str> = if has_head {
                 vec!["-C", &root, "diff", "--cached", "HEAD"]
             } else {
