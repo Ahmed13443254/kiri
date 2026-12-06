@@ -5,6 +5,9 @@ use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+pub const MAX_SHADOW_FILES: usize = 50;
+pub const MAX_SHADOW_FILE_BYTES: usize = 1024 * 1024;
+
 pub struct Worktree {
     pub path: PathBuf,
     pub branch: String,
@@ -110,6 +113,10 @@ impl Drop for TempFileGuard {
     }
 }
 
+fn looks_binary(bytes: &[u8]) -> bool {
+    bytes.iter().take(1024).any(|&b| b == 0)
+}
+
 /// Capture a non-destructive shadow Git tree snapshot of `dir` using a temporary
 /// `GIT_INDEX_FILE` outside `.git/index`. Returns `None` cleanly if `dir` is
 /// not inside a Git repository or `git` is unavailable.
@@ -134,7 +141,8 @@ pub fn shadow_snapshot(dir: &Path) -> Option<String> {
 }
 
 /// Compare two shadow tree SHAs and return `(abs_path, pre_turn_bytes_if_existed)`
-/// for every file created, modified, or deleted between them.
+/// for up to `MAX_SHADOW_FILES` non-binary files (capped at `MAX_SHADOW_FILE_BYTES`)
+/// created, modified, or deleted between them.
 pub fn shadow_diff_entries(dir: &Path, pre_tree: &str, post_tree: &str) -> Vec<(PathBuf, Option<Vec<u8>>)> {
     if pre_tree == post_tree {
         return Vec::new();
@@ -147,6 +155,9 @@ pub fn shadow_diff_entries(dir: &Path, pre_tree: &str, post_tree: &str) -> Vec<(
         .unwrap_or_else(|_| dir.to_path_buf());
     let mut entries = Vec::new();
     for line in raw.lines() {
+        if entries.len() >= MAX_SHADOW_FILES {
+            break;
+        }
         let mut parts = line.splitn(2, '\t');
         let Some(status) = parts.next() else { continue };
         let Some(rel) = parts.next() else { continue };
@@ -166,7 +177,10 @@ pub fn shadow_diff_entries(dir: &Path, pre_tree: &str, post_tree: &str) -> Vec<(
                 .args(["show", &format!("{pre_tree}:{rel}")])
                 .output()
             {
-                if out.status.success() {
+                if out.status.success()
+                    && out.stdout.len() <= MAX_SHADOW_FILE_BYTES
+                    && !looks_binary(&out.stdout)
+                {
                     entries.push((abs, Some(out.stdout)));
                 }
             }
@@ -192,20 +206,23 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kiri-shadow-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("app.txt");
+        let bin_file = dir.join("blob.bin");
         std::fs::write(&file, "before bash\n").unwrap();
+        std::fs::write(&bin_file, b"\x00\x01\x02binary-payload").unwrap();
 
         assert!(git(&dir, &["init"]).is_ok());
         let _ = git(&dir, &["config", "user.email", "test@kiri.local"]);
         let _ = git(&dir, &["config", "user.name", "Kiri Test"]);
-        assert!(git(&dir, &["add", "app.txt"]).is_ok());
+        assert!(git(&dir, &["add", "app.txt", "blob.bin"]).is_ok());
         assert!(git(&dir, &["commit", "-m", "init"]).is_ok());
 
         // User adds an untracked/unstaged edit before the turn; real .git/index must remain untouched.
         let status_before = git(&dir, &["status", "--porcelain"]).unwrap();
         let pre = shadow_snapshot(&dir).expect("pre shadow tree");
 
-        // Simulate a Bash command mutating an existing file and creating a new file.
+        // Simulate a Bash command mutating text + binary files and creating a new file.
         std::fs::write(&file, "after bash\n").unwrap();
+        std::fs::write(&bin_file, b"\x00\x01\x02modified-binary").unwrap();
         let extra = dir.join("generated.log");
         std::fs::write(&extra, "new file\n").unwrap();
 
@@ -230,6 +247,12 @@ mod tests {
             .find(|(p, _)| p.file_name().and_then(|s| s.to_str()) == Some("generated.log"))
             .expect("generated.log creation recorded");
         assert!(extra_entry.1.is_none());
+        assert!(
+            !diffs
+                .iter()
+                .any(|(p, _)| p.file_name().and_then(|s| s.to_str()) == Some("blob.bin")),
+            "binary pre-images must be skipped to prevent transcript bloat"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

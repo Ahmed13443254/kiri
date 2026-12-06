@@ -312,10 +312,6 @@ pub async fn bash(rt: &Arc<Runtime>, input: &Value) -> ToolResult {
         false
     };
 
-    if background {
-        return background_start(rt, &command, &cwd, &want_shell).await;
-    }
-
     let backend = crate::exec::sandbox::detect_backend();
     if use_sandbox && !backend.is_available() {
         let msg = match &backend {
@@ -353,6 +349,10 @@ pub async fn bash(rt: &Arc<Runtime>, input: &Value) -> ToolResult {
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     apply_safe_env_with_extra(&mut cmd, &extra_env_allow);
+
+    if background {
+        return background_start(rt, &command, cmd, use_sandbox).await;
+    }
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -437,21 +437,19 @@ pub async fn bash(rt: &Arc<Runtime>, input: &Value) -> ToolResult {
 async fn background_start(
     rt: &Arc<Runtime>,
     command: &str,
-    cwd: &Path,
-    shell: &str,
+    mut cmd: tokio::process::Command,
+    use_sandbox: bool,
 ) -> ToolResult {
     let id = format!("bash-{}", uuid::Uuid::new_v4().simple());
-    let mut cmd = shell_command(shell, command);
-    cmd.current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    apply_safe_env(&mut cmd);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return ToolResult::err(format!("Bash: spawn failed: {e}")),
+    };
+    let job_guard = if use_sandbox {
+        crate::exec::sandbox::attach_process_sandbox(&child)
+    } else {
+        None
     };
 
     let status_cell = Arc::new(Mutex::new("running".to_string()));
@@ -474,6 +472,7 @@ async fn background_start(
     let stop2 = stop_cell.clone();
 
     tokio::spawn(async move {
+        let _job_guard = job_guard;
         let mut stdout = child.stdout.take();
         let mut stderr = child.stderr.take();
         let mut out_done = stdout.is_none();
@@ -789,6 +788,41 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert_eq!(status, "stopped", "TaskStop did not stop the background shell");
+    }
+
+    /// Background Bash must never bypass sandbox denied paths or unavailability checks.
+    #[tokio::test]
+    async fn background_bash_enforces_sandbox_policy() {
+        let mut settings = crate::session_state::Settings::default();
+        settings.merged.insert(
+            "sandbox".into(),
+            json!({
+                "enabled": true,
+                "failIfUnavailable": true,
+                "allowUnsandboxedFallback": false,
+                "deniedPaths": ["~/.ssh", "**/.env*"]
+            }),
+        );
+        let cfg = crate::runtime::tests::test_config();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let rt = Runtime::new(
+            cfg,
+            settings,
+            tx,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            crate::permissions::Mode::Default,
+        );
+
+        let res = bash(
+            &rt,
+            &json!({"command": "cat ~/.ssh/id_rsa", "background": true}),
+        )
+        .await;
+        assert!(res.is_error, "background bash must enforce sandbox denied paths");
+        let text = res.content[0]["text"].as_str().unwrap_or("");
+        assert!(text.contains("sandbox blocked"), "unexpected error: {text}");
     }
 
     /// Executing a real shell env dump via `Bash` must never expose secret provider keys.

@@ -825,7 +825,6 @@ impl Runtime {
             h.push(json!({"role": "user", "content": [{"type": "text", "text": prompt}]}));
         }
 
-        let system = crate::agent::build_system_blocks(self);
         let allow = self
             .allowed_tools_override
             .lock()
@@ -846,7 +845,16 @@ impl Runtime {
             if self.is_cancelled() {
                 return Ok("Subagent interrupted.".to_string());
             }
-            crate::agent::check_budget_guardrail(self, "Agent", &json!({"subagent_type": agent_type, "description": description})).await?;
+            crate::agent::check_budget_guardrail(
+                self,
+                "Agent",
+                &json!({"subagent_type": agent_type, "description": description}),
+            )
+            .await?;
+
+            // Rebuild system blocks inside the loop so Tier 3 conditional `.mdc`
+            // rules match files touched by this subagent while keeping Tier 1/2 cached.
+            let system = crate::agent::build_system_blocks(self);
 
             let mut request = json!({
                 "model": self.route_model(crate::guardrails::ModelRole::Subagent),
@@ -854,7 +862,7 @@ impl Runtime {
                 "system": system,
                 "messages": self.history.lock().unwrap().clone(),
             });
-            let mut tool_defs = crate::agent::build_tools_cached(self);
+            let mut tool_defs = crate::agent::build_tools(self);
             if let Some(allow) = &allow {
                 tool_defs.retain(|t| {
                     t.get("name")
@@ -863,9 +871,16 @@ impl Runtime {
                         .unwrap_or(false)
                 });
             }
+            if let Some(last) = tool_defs.last_mut().and_then(Value::as_object_mut) {
+                last.insert(
+                    "cache_control".to_string(),
+                    json!({"type": "ephemeral"}),
+                );
+            }
             if !tool_defs.is_empty() {
                 request["tools"] = Value::Array(tool_defs);
             }
+            crate::agent::enforce_cache_breakpoint_limit(&mut request);
 
             let no_stream = |_: crate::api::Delta| -> Result<()> { Ok(()) };
             let mut sink = no_stream;
