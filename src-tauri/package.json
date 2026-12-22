@@ -7,7 +7,7 @@
   },
   "keywords": [],
   "author": "",
-  "license": "ISC",
+  "license": "SEE LICENSE IN ../LICENSE",
   "description": "",
   "devDependencies": {
     "@tauri-apps/cli": "^2.12.4"

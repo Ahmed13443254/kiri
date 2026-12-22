@@ -3,7 +3,7 @@ name = "kiri"
 version = "0.1.0"
 description = "kiri - an agentic coding desktop app"
 edition = "2021"
-license = "Apache-2.0"
+license-file = "../LICENSE"
 
 [lib]
 name = "kiri_lib"

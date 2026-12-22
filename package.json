@@ -15,7 +15,7 @@
     "test:host": "cargo test --manifest-path src-tauri/Cargo.toml --lib",
     "verify": "npm run typecheck && npm run i18n && npm run check:local && npm run test:engine && npm run test:host"
   },
-  "license": "Apache-2.0",
+  "license": "SEE LICENSE IN LICENSE",
   "dependencies": {
     "@tauri-apps/api": "^2",
     "@tauri-apps/plugin-dialog": "^2.8.4",
